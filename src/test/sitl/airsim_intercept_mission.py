@@ -110,6 +110,71 @@ INTERACTIVE_CONTROLS = (
 def apply_interceptor_profile(params, args):
     """Keep shared YAML tuning; apply only CLI limits and the SITL attitude source."""
     params["estimation"]["gyro_attitude_during_mission"] = False
+    # Guidance backend A/B (drone_interceptor guidance.backend): the LESO
+    # LOS-space observer (leso.*) or the IMM-UKF baseline. The yaml carries
+    # the HOT/harness profile; when the LESO runs HERE the deployed-detector
+    # COLD profile is layered on top (lambda_az frame jitter measured 24.7 deg
+    # rms / bbox size +-15-25% over-bound: without this the observer rails and
+    # the camera guard aborts; see drone_interceptor doc/leso_dev_plan.md P4).
+    if getattr(args, "guidance_backend", None):
+        params.setdefault("guidance", {})["backend"] = args.guidance_backend
+        if args.guidance_backend == "leso":
+            params.setdefault("leso", {}).update({
+                "wo": 15.0,
+                "N": 5.0,             # UKF-clean lambda input carries agility now
+                "N_low": 3.2,  # crossing-geometry arrivals: lamdot 0.8-1.5 at 8-12 m makes
+                              # N=4 lateral demand 25-35 m/s^2 exceed the tilt envelope,
+                              # starving the axial channel (Vc stall variance 1.35-6.8 m);
+                "x2_ctrl_tau": 0.35,  # control-side lam_dot smoothing (0.15 still churns on
+                                 # the real detector — stable point; lead lag remains the
+                                 # known miss driver)
+                "x2_deadband": 0.03,
+                "yaw_ff_gain": 0.0,   # P-only heading (ff wagged the nose)
+                "yaw_ff_max": 0.5,
+                "a_lat_max": 8.0,
+                "eta_q": 0.01,
+                "eta_sigma_frac": 0.15,   # multiplicative size-noise model
+                "eta_r_floor": 0.01,
+                "quarantine_s": 2.5,      # launch pitch-over: accept-but-ignore
+                                          # vision (observed el swings +-0.9 rad
+                                          # in 0.4 s railing x2 within 0.6 s)
+                "b0_auth_full": 0.10,     # far-range authority ramp
+                "b0_auth_floor": 0.15,  # raw-detector regime needed 0.06; the UKF bearing
+                                      # input is clean enough for lead authority
+                "use_estimator_width": False,
+                # Measurement source = the IMM-UKF's filtered r_est bearing (the
+                # VERIFIED frame/pose/measurement chain; the UKF's IMM likelihoods
+                # reject the 24.7 deg detector jitter that rails fixed-gain
+                # corrections — the LESO keeps its lambda_dot/d-hat APN role)
+                "use_estimator_los": True,
+            })
+            # Run-to-run variance root cause (13:15-13:20 batch): the monocular
+            # w_est converged 0.81 (good, 1.1 m miss) vs 0.56-0.60 (bad, 6-10 m
+            # miss) — a 3x r_est scale error that fires every range-keyed
+            # endgame gate early and stalls the closure (ax 10 -> 4.8 -> 0).
+            # FREEZE the width at the detector-EQUIVALENT value (bbox 133 px at
+            # 14.6 m -> W_meas ~1.87; the bench-rig freeze_width mechanism,
+            # proven for known-size targets) — deterministic r_est scale.
+            params["estimation"]["freeze_width"] = True
+            params["estimation"]["w_guess"] = 1.8
+            # Terminal punch-through: an orbiting target's endgame LOS rate is
+            # PHYSICALLY >= v_perp/r (~0.31 rad/s at 2.5 m/s / 8 m), so the
+            # stock 0.15 rad/s floor gate NEVER engages and the visual image
+            # cap (600 px*m/s / bbox ~ 3-4 m/s inside 10 m) brakes the
+            # closure to a stall — observed perfect-aim 5.48 m RADIAL miss
+            # (Vc 15.5 -> -0.7, 2026-11-19). Widen the gate so the 12 m/s
+            # floor holds through the crossing endgame.
+            params["controller"]["terminal_speed_los_rate_threshold"] = 0.6
+            # The lamdot floor gate rides a SPIKY EMA (raw bearing diff carries
+            # the +-24 deg detector jitter) — instant thresholds only flip
+            # between never/always (1.2 barreled mid-course and nearly tumbled,
+            # 12:10 run). Hold the endgame closure through the IMAGE-BRAKE
+            # path instead: visual cap = max(floor, gain/bbox), calibrated for
+            # the tracker's ~2.0 m over-bound width (bbox ~200 px at true 8 m):
+            # floor 8.5 m/s + gain 2000 keeps 9-12 m/s inside 12 m; the
+            # turn-radius cap still bounds maneuverability.
+            params["controller"]["visual_speed_gain"] = 2000.0
+            params["controller"]["visual_speed_floor"] = 11.0
     controller = params["controller"]
     controller["v_des"] = args.guidance_speed
     controller["v_pn_ref"] = min(args.guidance_speed, controller["v_pn_ref"])
@@ -2184,6 +2249,8 @@ def parse_arguments(argv=None):
                         help="override physics.max_tilt_deg/_terminal (deg). 95 = missile-mode dive envelope of the quaternion attitude layer; default keeps the yaml flight profile.")
     parser.add_argument("--terminal-floor", type=float, default=None,
                         help="override controller.terminal_speed_floor (m/s). Lower = slower\nkinetic pass with a proportionally tighter timing window; default keeps the yaml.")
+    parser.add_argument("--guidance-backend", choices=("imm_ukf", "leso"), default=None,
+                        help="drone_interceptor guidance.backend A/B (default: yaml/imm_ukf)")
     parser.add_argument("--target-width", type=float, default=None,
                         help="override estimation.w_guess (m) with the target's effective\nvisual width; calibrate from close-range bbox*GT_range/focal. Default keeps the yaml.")
     parser.add_argument("--rate-control-attenuation", action=argparse.BooleanOptionalAction,

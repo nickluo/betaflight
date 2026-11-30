@@ -96,6 +96,27 @@ static int32_t schedLoopStartMaxCycles;
 static uint32_t schedLoopStartDeltaDownCycles;
 static uint32_t schedLoopStartDeltaUpCycles;
 
+#if defined(SIMULATOR_BUILD)
+static void schedulerSimInit(void);
+void schedulerSimPrint(void);
+#endif
+
+// Realtime tasks gap guard, a fallback for the simulator. scheduler() runs the gyro, filtering
+// and PID tasks at a gyro period boundary. When a pass is more than a period late the recovery in
+// scheduler() pushes the boundary ahead by whole periods and the realtime tasks wait for it. With
+// the guard enabled, a pass that would not run them (the boundary is still ahead) but finds them
+// not run for SCHEDULER_REALTIME_MAX_GAP_PERIODS periods counts as a boundary: it runs them at
+// once, starts the period grid at its own entry, and goes on to the next boundary one period
+// later, running one lower priority task as after any boundary. When they run on time the guard
+// does nothing. Compiled for unit tests too, where it is off unless a test enables it.
+#define SCHEDULER_REALTIME_MAX_GAP_PERIODS 1
+
+#if defined(SIMULATOR_BUILD) || defined(UNIT_TEST)
+STATIC_UNIT_TESTED uint8_t schedulerRealtimeMaxGapPeriods;
+static bool schedulerRealtimeSeen;
+static uint32_t schedulerRealtimeLastCycles;
+#endif
+
 int32_t taskGuardCycles;
 static int32_t taskGuardMinCycles;
 static int32_t taskGuardMaxCycles;
@@ -110,7 +131,7 @@ STATIC_UNIT_TESTED FAST_DATA_ZERO_INIT int taskQueueSize = 0;
 static FAST_DATA_ZERO_INIT bool gyroEnabled;
 
 static int32_t desiredPeriodCycles;
-static uint32_t lastTargetCycles;
+STATIC_UNIT_TESTED uint32_t lastTargetCycles;
 
 static uint8_t skippedRxAttempts = 0;
 #ifdef USE_OSD
@@ -387,6 +408,11 @@ void schedulerInit(void)
 
     desiredPeriodCycles = (int32_t)clockMicrosToCycles((uint32_t)getTask(TASK_GYRO)->attribute->desiredPeriodUs);
 
+#if defined(SIMULATOR_BUILD)
+    schedulerRealtimeMaxGapPeriods = SCHEDULER_REALTIME_MAX_GAP_PERIODS;
+    schedulerSimInit();
+#endif
+
     lastTargetCycles = getCycleCounter();
 
 #if defined(USE_LATE_TASK_STATISTICS)
@@ -500,6 +526,114 @@ static void readSchedulerLocals(task_t *selectedTask, uint8_t selectedTaskDynami
 }
 #endif
 
+
+
+#if defined(SIMULATOR_BUILD)
+// [SCHEDDBG] Simulator only. run() sleeps between scheduler passes, so a pass is about 100 us
+// and the 1 ms gyro period is ten passes. The period boundary is kept relative to the last run
+// of the gyro, filtering and PID tasks, and the recovery in scheduler() only pushes it ahead by
+// whole periods: after one pass that took more than about two periods (the OS descheduling this
+// thread for a few ms does) every later pass is late again, the boundary is pushed on again,
+// and the realtime tasks only run when the remainder to that boundary happens to fall under
+// schedLoopStartCycles - passes of ~100 us step over those 12 us most of the time. Lower
+// priority tasks keep running meanwhile. That starved the realtime tasks for 30-800 ms at a
+// time, dozens of times per flight: the controller's gyro stood still at its last sample with
+// the accelerometer in the same frames moving, the motors kept their last outputs, and the
+// vehicle turned away uncontrolled (launcher failures of 2026-11-27). The gap guard above ends
+// it; SITL_SCHED_GUARD=0 disables the guard (to reproduce) and SITL_SCHED_TRACE=<ms> prints the
+// last passes whenever the realtime tasks were not run for that long. The printing is done by
+// run() after the pass (schedulerSimPrint), so that it does not delay the realtime tasks; it
+// does delay the next pass by about a millisecond, so a threshold of a few ms would re-arm
+// itself - keep it at 5 ms or more.
+#include <stdio.h>
+#include <stdlib.h>
+
+#define SCHED_SIM_PASSES 256
+#define SCHED_SIM_TEXT (SCHED_SIM_PASSES * 96 + 512)
+
+static uint8_t schedSimTrace;                   // 0 off, 1 recording, 2 a trace waits for run() to print it
+static int32_t schedSimTraceGapCycles;
+static long schedSimTraceGapMs;
+static uint32_t schedSimLastEntryCycles;
+static int32_t schedSimPendingGapCycles;
+static timeUs_t schedSimPendingFcUs;
+
+struct schedSimPass_s {
+    uint32_t iterationCycles;    // from the previous scheduler entry to this one
+    int32_t entryRemaining;      // cycles to the gyro period boundary on entry, before the recovery
+    uint32_t taskCycles;         // what the task after the realtime tasks took
+    int16_t taskId;              // that task, -1 for none
+    uint8_t flags;               // 1: boundary pushed on, 2: gap guard ran the realtime tasks, 4: realtime tasks ran
+};
+static struct schedSimPass_s schedSimRing[SCHED_SIM_PASSES];
+static uint8_t schedSimNext;
+static char schedSimText[SCHED_SIM_TEXT];
+
+static void schedulerSimInit(void)
+{
+    const char *trace = getenv("SITL_SCHED_TRACE");
+    if (trace != NULL) {
+        const long ms = atol(trace);
+        if (ms > 0 && ms <= 60000) {
+            schedSimTraceGapCycles = (int32_t)clockMicrosToCycles((uint32_t)ms * 1000);
+            schedSimTraceGapMs = ms;
+            schedSimTrace = 1;
+            for (unsigned i = 0; i < SCHED_SIM_PASSES; i++) {
+                schedSimRing[i].taskId = -1;
+            }
+        }
+    }
+    const char *guard = getenv("SITL_SCHED_GUARD");
+    if (guard != NULL && strcmp(guard, "0") == 0) {
+        schedulerRealtimeMaxGapPeriods = 0;
+    }
+    schedSimLastEntryCycles = getCycleCounter();
+    // The settings go on disk with every flight log (sitl.log): the state of the guard and the
+    // trace threshold of a recorded flight must not have to be inferred from its behaviour.
+    fprintf(stderr, "[SCHEDDBG] simulator scheduler: realtime task gap guard %s; starvation trace %s\n",
+            schedulerRealtimeMaxGapPeriods != 0 ? "on" : "off (SITL_SCHED_GUARD=0)",
+            schedSimTrace != 0 ? "armed" : "off");
+    if (schedSimTrace != 0) {
+        fprintf(stderr, "[SCHEDDBG] starvation trace threshold %ld ms\n", schedSimTraceGapMs);
+    }
+}
+
+// Called by run() once a pass is over. One write for the whole trace.
+void schedulerSimPrint(void)
+{
+    if (schedSimTrace != 2) {
+        return;
+    }
+    char *text = schedSimText;
+    const char * const end = text + sizeof(schedSimText);
+    int written = snprintf(text, end - text, "[SCHEDDBG] realtime tasks not run for %d us, resumed at fc_us %lu "
+                         "(gyro period %d us, loop start %d us): the last %d scheduler passes, oldest first; "
+                         "flags P boundary pushed on, F gap guard, R realtime tasks ran, T a task ran\n",
+                         (int)schedSimPendingGapCycles, (unsigned long)(uint32_t)schedSimPendingFcUs,
+                         (int)desiredPeriodCycles, (int)schedLoopStartCycles, SCHED_SIM_PASSES);
+    for (unsigned n = 1; written > 0 && text + written < end && n <= SCHED_SIM_PASSES; n++) {
+        const struct schedSimPass_s *pass = &schedSimRing[(schedSimNext + n) % SCHED_SIM_PASSES];
+        char flags[5];
+        flags[0] = (pass->flags & 1) ? 'P' : '-';
+        flags[1] = (pass->flags & 2) ? 'F' : '-';
+        flags[2] = (pass->flags & 4) ? 'R' : '-';
+        flags[3] = (pass->taskId >= 0) ? 'T' : '-';
+        flags[4] = '\0';
+        text += written;
+        written = snprintf(text, end - text, "[SCHEDDBG] %4u %8u %7d   %s  %.20s (%u)\n", n,
+                           (unsigned)pass->iterationCycles, (int)pass->entryRemaining, flags,
+                           pass->taskId >= 0 ? getTask((taskId_e)pass->taskId)->attribute->taskName : "-",
+                           (unsigned)pass->taskCycles);
+    }
+    if (written > 0) {
+        text += written;
+        fwrite(schedSimText, 1, text - schedSimText, stderr);
+    }
+    schedSimTrace = 1;
+    schedSimNext = (schedSimNext + 1) % SCHED_SIM_PASSES;
+}
+#endif
+
 FAST_CODE void scheduler(void)
 {
     static uint32_t checkCycles = 0;
@@ -540,6 +674,22 @@ FAST_CODE void scheduler(void)
         nextTargetCycles = lastTargetCycles + desiredPeriodCycles;
         schedLoopRemainingCycles = cmpTimeCycles(nextTargetCycles, nowCycles);
 
+#if defined(SIMULATOR_BUILD) || defined(UNIT_TEST)
+        const uint32_t realtimeEntryCycles = nowCycles;
+        bool realtimeForced = false;
+#endif
+#if defined(SIMULATOR_BUILD)
+        if (schedSimTrace == 1) {
+            struct schedSimPass_s *pass = &schedSimRing[schedSimNext];
+            pass->iterationCycles = nowCycles - schedSimLastEntryCycles;
+            schedSimLastEntryCycles = nowCycles;
+            pass->entryRemaining = schedLoopRemainingCycles;
+            pass->taskCycles = 0;
+            pass->taskId = -1;
+            pass->flags = 0;
+        }
+#endif
+
         if (schedLoopRemainingCycles < -desiredPeriodCycles) {
             /* A task has so grossly overrun that at entire gyro cycle has been skipped
              * This is most likely to occur when connected to the configurator via USB as the serial
@@ -548,6 +698,11 @@ FAST_CODE void scheduler(void)
              */
             nextTargetCycles += desiredPeriodCycles * (1 + (schedLoopRemainingCycles / -desiredPeriodCycles));
             schedLoopRemainingCycles = cmpTimeCycles(nextTargetCycles, nowCycles);
+#if defined(SIMULATOR_BUILD)
+            if (schedSimTrace) {
+                schedSimRing[schedSimNext].flags |= 1;
+            }
+#endif
         }
 
         // Tune out the time lost between completing the last task execution and re-entering the scheduler
@@ -555,6 +710,23 @@ FAST_CODE void scheduler(void)
             (schedLoopStartCycles < schedLoopStartMaxCycles)) {
             schedLoopStartCycles += schedLoopStartDeltaUpCycles;
         }
+
+#if defined(SIMULATOR_BUILD) || defined(UNIT_TEST)
+        // Gap guard: the boundary is still ahead, so this pass would not run the realtime tasks,
+        // and they have not run for a period - count this pass as the boundary.
+        if (schedulerRealtimeSeen && schedulerRealtimeMaxGapPeriods != 0 &&
+            schedLoopRemainingCycles >= schedLoopStartCycles &&
+            cmpTimeCycles(nowCycles, schedulerRealtimeLastCycles) >= (int32_t)schedulerRealtimeMaxGapPeriods * desiredPeriodCycles) {
+            nextTargetCycles = realtimeEntryCycles;
+            schedLoopRemainingCycles = 0;
+            realtimeForced = true;
+#if defined(SIMULATOR_BUILD)
+            if (schedSimTrace) {
+                schedSimRing[schedSimNext].flags |= 2;
+            }
+#endif
+        }
+#endif
 
         // Once close to the timing boundary, poll for it's arrival
         if (schedLoopRemainingCycles < schedLoopStartCycles) {
@@ -567,7 +739,25 @@ FAST_CODE void scheduler(void)
                 schedLoopRemainingCycles = cmpTimeCycles(nextTargetCycles, nowCycles);
             }
 #endif
+#if defined(SIMULATOR_BUILD)
+            const int32_t realtimeGapCycles = schedulerRealtimeSeen ? cmpTimeCycles(realtimeEntryCycles, schedulerRealtimeLastCycles) : 0;
+#endif
+#if defined(SIMULATOR_BUILD) || defined(UNIT_TEST)
+            schedulerRealtimeLastCycles = realtimeEntryCycles;
+            schedulerRealtimeSeen = true;
+#endif
             currentTimeUs = micros();
+#if defined(SIMULATOR_BUILD)
+            if (schedSimTrace) {
+                schedSimRing[schedSimNext].flags |= 4;
+            }
+            if (schedSimTrace == 1 && realtimeGapCycles > schedSimTraceGapCycles) {
+                // run() prints it once this pass is over: printing here would hold up the realtime tasks
+                schedSimPendingGapCycles = realtimeGapCycles;
+                schedSimPendingFcUs = currentTimeUs;
+                schedSimTrace = 2;
+            }
+#endif
             taskExecutionTimeUs += schedulerExecuteTask(gyroTask, currentTimeUs);
 
             if (gyroFilterReady()) {
@@ -634,6 +824,14 @@ FAST_CODE void scheduler(void)
             }
 #endif
             lastTargetCycles = nextTargetCycles;
+
+#if defined(SIMULATOR_BUILD) || defined(UNIT_TEST)
+            if (realtimeForced) {
+                // This pass counted as the period boundary (the grid starts at its entry) and goes on
+                // to the next one, one period later, with the usual budget for one lower priority task.
+                nextTargetCycles += desiredPeriodCycles;
+            }
+#endif
 
             gyroDev_t *gyro = gyroActiveDev();
 
@@ -789,7 +987,17 @@ FAST_CODE void scheduler(void)
 
             if (!gyroEnabled || firstSchedulingOpportunity || (taskRequiredTimeCycles < schedLoopRemainingCycles)) {
                 uint32_t antipatedEndCycles = nowCycles + taskRequiredTimeCycles;
+#if defined(SIMULATOR_BUILD)
+                const timeUs_t schedSimBeforeTaskUs = taskExecutionTimeUs;
+#endif
                 taskExecutionTimeUs += schedulerExecuteTask(selectedTask, currentTimeUs);
+#if defined(SIMULATOR_BUILD)
+                if (schedSimTrace) {
+                    struct schedSimPass_s *pass = &schedSimRing[schedSimNext];
+                    pass->taskId = (int16_t)(selectedTask - tasks);
+                    pass->taskCycles = (uint32_t)(taskExecutionTimeUs - schedSimBeforeTaskUs);
+                }
+#endif
                 nowCycles = getCycleCounter();
                 int32_t cyclesOverdue = cmpTimeCycles(nowCycles, antipatedEndCycles);
 
@@ -853,6 +1061,11 @@ FAST_CODE void scheduler(void)
     DEBUG_SET(DEBUG_SCHEDULER, 2, micros() - schedulerStartTimeUs - taskExecutionTimeUs); // time spent in scheduler
 #endif
 
+#if defined(SIMULATOR_BUILD)
+    if (schedSimTrace == 1) {
+        schedSimNext = (schedSimNext + 1) % SCHED_SIM_PASSES;
+    }
+#endif
     scheduleCount++;
 }
 

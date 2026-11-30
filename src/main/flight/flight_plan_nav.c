@@ -83,6 +83,14 @@
 #define FP_FLYAWAY_MARGIN_MAX_M   100.0f
 #define FP_FLYAWAY_LEG_FRACTION   0.25f
 #define FP_FLYAWAY_BRAKE_ACCEL_MSS 3.0f
+// XY-estimate invalidity must persist this long before the plan aborts on it.
+// The position estimator coasts through brief GPS dropouts (measurement-age
+// based validity); this grace is the consumer-side backstop for any other
+// single-sample invalidation path (e.g. a mode-bit glitch clearing xyEnabled
+// for one 10 ms estimator tick). One second costs nothing against a genuine
+// estimator loss - the craft flies the last nav command - but rides out the
+// transients that would otherwise end a rescue mid-return.
+#define FP_ESTIMATOR_ABORT_GRACE_US 1000000u
 
 // Approach braking: caps the nav velocity target to sqrt(2*decel*distance) so
 // legs decelerate into the waypoint instead of carrying cruise speed into the
@@ -215,6 +223,11 @@ static struct {
     float flyawayMarginM;
     float maxSpeedSinceProgressMps; // fastest ground speed since the last progress
     timeUs_t lastProgressUs;
+
+    // Sustained-invalidity tracking for the estimator abort: a single-sample
+    // XY-invalid reading (mode-bit glitch, fix dip between consumer ticks)
+    // must not kill the plan - only outlive the grace window below.
+    timeUs_t xyInvalidSinceUs;
 
     // Heading-fault detector integrator, and the timestamp the per-cycle dt is
     // derived from (flightPlanNavUpdate's cadence is not a fixed rate).
@@ -461,6 +474,7 @@ static bool dispatchWaypoint(void)
     fp.maxSpeedSinceProgressMps = 0.0f;
     fp.lastProgressUs = micros();
     fp.hdgFaultTimeS = 0.0f;
+    fp.xyInvalidSinceUs = 0;
     return true;
 }
 
@@ -468,6 +482,7 @@ static void abortMission(flightPlanAbortReason_e reason)
 {
     fp.state = FP_NAV_ABORTED;
     fp.abortReason = reason;
+    fp.xyInvalidSinceUs = 0;
     fp.patternPending = false;
     fp.patternActive = false;
     fp.inPreTurn = false;
@@ -1537,8 +1552,16 @@ void flightPlanNavUpdate(timeUs_t currentTimeUs)
 
     if (fp.state == FP_NAV_TARGETING || fp.state == FP_NAV_HOLDING) {
         if (!positionEstimatorIsValidXY()) {
-            abortMission(FP_ABORT_ESTIMATOR);
-            return;
+            // Grace: ride out transient single-sample invalidity; only a
+            // sustained loss aborts the plan (see FP_ESTIMATOR_ABORT_GRACE_US).
+            if (fp.xyInvalidSinceUs == 0) {
+                fp.xyInvalidSinceUs = currentTimeUs;
+            } else if (cmpTimeUs(currentTimeUs, fp.xyInvalidSinceUs) >= (timeDelta_t)FP_ESTIMATOR_ABORT_GRACE_US) {
+                abortMission(FP_ABORT_ESTIMATOR);
+                return;
+            }
+        } else {
+            fp.xyInvalidSinceUs = 0;
         }
 
         checkGeofence(currentTimeUs);

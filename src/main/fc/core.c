@@ -58,6 +58,11 @@
 #include "fc/rc_controls.h"
 #include "fc/runtime_config.h"
 #include "fc/stats.h"
+#ifdef SIMULATOR_BUILD
+// [RTHDBG] SITL-only rescue-switch diagnostics (gated by SITL_RTH_TRACE=1)
+#include <stdio.h>
+#include <stdlib.h>
+#endif
 
 #include "flight/failsafe.h"
 #include "flight/gps_rescue.h"
@@ -1137,16 +1142,61 @@ void processRxModes(timeUs_t currentTimeUs)
     bool rescueDescentRequest = false;
     static bool rescueSwitchStaged = false;
     static bool rescueSwitchDescending = false;
+    static bool rescueSwitchPrevActive = false;
+    static bool rescueSwitchFlewOnce = false;
+    static uint32_t rescueSwitchGapMs = 0;
     static uint8_t rescueSwitchRestarts = 0;
     static uint32_t rescueSwitchAbortMs = 0;
     if (ARMING_FLAG(ARMED) && IS_RC_MODE_ACTIVE(BOXGPSRESCUE) && !failsafeIsActive()) {
         if (!rescueSwitchStaged) {
             rescueSwitchStaged = flightPlanNavStageRescuePlan();
         }
-        // Latch the descent once the staged plan aborts: re-engaging would only
-        // re-fly into the same abort. A staging failure (no fix) is not latched -
-        // if a fix returns, staging succeeds next cycle and the real plan flies.
-        if (rescueSwitchStaged && flightPlanNavGetState() == FP_NAV_ABORTED) {
+        // Latch the descent once the staged plan aborts, or on the falling
+        // edge of a plan that was flying: the fix-loss disengage path clears
+        // the executor without setting FP_NAV_ABORTED, and without this latch
+        // the held switch would neither re-stage (staged stays true) nor fall
+        // back to the descent - leaving the craft in bare ANGLE/rate at
+        // cruise speed. The edge (not a level test) keeps the staging ->
+        // engagement gap of the recovery re-stage from re-latching instantly.
+        // A staging failure (no fix) is not latched - if a fix returns,
+        // staging succeeds next cycle and the real plan flies. A plan that
+        // stays staged-but-not-engaged (e.g. the fix died inside the staging
+        // -> engagement gap) trips the 500 ms gap watchdog below.
+        const bool rescuePlanActive = flightPlanNavIsRescuePlanActive();
+        const bool rescuePlanLost = rescueSwitchPrevActive && !rescuePlanActive;
+        rescueSwitchPrevActive = rescuePlanActive;
+        if (rescuePlanActive) {
+            rescueSwitchFlewOnce = true;
+        }
+        if (rescueSwitchStaged && !rescuePlanActive && !STATE(GPS_FIX)) {
+            // Staged but the fix died before engagement could complete:
+            // invalidate the staging so the retry loop owns it - no fix means
+            // the descent request (!staged), a returning fix means a fresh
+            // stage and the real plan flies.
+            rescueSwitchStaged = false;
+            rescueSwitchGapMs = 0;
+        } else if (rescueSwitchStaged && rescueSwitchFlewOnce && !rescuePlanActive && !rescueSwitchDescending) {
+            // A plan that flew, then went quiet without aborting while the
+            // fix stayed healthy (e.g. the fix dropped and returned inside
+            // the recovery re-stage -> engagement gap): the 500 ms gap
+            // watchdog latches the descent rather than leave the craft in
+            // bare ANGLE at cruise speed. The first engagement is exempt -
+            // the OFFBOARD host-authority strip can legitimately hold it off
+            // for seconds, and the staging-failure branch already covers a
+            // dead fix there.
+            if (rescueSwitchGapMs == 0) {
+                rescueSwitchGapMs = millis();
+            } else if (millis() - rescueSwitchGapMs > 500) {
+                rescueSwitchDescending = true;
+                if (rescueSwitchAbortMs == 0) {
+                    rescueSwitchAbortMs = millis();
+                }
+            }
+        } else {
+            rescueSwitchGapMs = 0;
+        }
+        if (rescueSwitchStaged
+            && (flightPlanNavGetState() == FP_NAV_ABORTED || rescuePlanLost)) {
             rescueSwitchDescending = true;
             if (rescueSwitchAbortMs == 0) {
                 rescueSwitchAbortMs = millis();
@@ -1174,9 +1224,38 @@ void processRxModes(timeUs_t currentTimeUs)
         } else {
             rescueSwitchRequest = true;
         }
+#ifdef SIMULATOR_BUILD
+        // [RTHDBG] rescue-switch state machine (SITL only), gated by SITL_RTH_TRACE=1
+        {
+            static int dbgEnabled = -1;
+            static bool lastStaged = true, lastDescending = false, lastActive = false;
+            static uint8_t lastRestarts = 0;
+            static uint32_t lastMs;
+            if (dbgEnabled < 0) {
+                dbgEnabled = (getenv("SITL_RTH_TRACE") != NULL) ? 1 : 0;
+            }
+            const uint32_t nowMs = millis();
+            if (dbgEnabled
+                && (lastStaged != rescueSwitchStaged || lastDescending != rescueSwitchDescending
+                    || lastActive != rescuePlanActive || lastRestarts != rescueSwitchRestarts
+                    || nowMs - lastMs >= 1000)) {
+                lastStaged = rescueSwitchStaged; lastDescending = rescueSwitchDescending;
+                lastActive = rescuePlanActive; lastRestarts = rescueSwitchRestarts; lastMs = nowMs;
+                fprintf(stderr, "[RTHDBG] CORE ms=%u staged=%d descending=%d active=%d state=%d "
+                    "restarts=%u abortMs=%u gapMs=%u fix=%d home=%d xy=%d req=%d\n",
+                    nowMs, rescueSwitchStaged, rescueSwitchDescending, rescuePlanActive,
+                    flightPlanNavGetState(), rescueSwitchRestarts, rescueSwitchAbortMs,
+                    rescueSwitchGapMs, STATE(GPS_FIX), STATE(GPS_FIX_HOME),
+                    positionEstimatorIsValidXY(), rescueSwitchRequest);
+            }
+        }
+#endif
     } else {
         rescueSwitchStaged = false;
         rescueSwitchDescending = false;
+        rescueSwitchPrevActive = false;
+        rescueSwitchFlewOnce = false;
+        rescueSwitchGapMs = 0;
         rescueSwitchRestarts = 0;
         rescueSwitchAbortMs = 0;
     }

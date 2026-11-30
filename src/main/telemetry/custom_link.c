@@ -494,6 +494,37 @@ static int16_t clScaleFloat(float v, float scale)
 // 1 g = acc_1G counts, level accelerometer = +1000 mg on Z.
 
 #define CL_SIM_GYRO_SCALE       16.4f   // sitl.c GYRO_SCALE
+
+// A rotation of the body that the 0x21 gyro did not carry (the simulator applied it in one
+// step): inserted into the attitude solution at the attitude time it is dated for, once, and
+// announced to the host with a 0x17 frame so that strapdown integrators insert it there too.
+// It is deliberately NOT put on the 0x10 gyro: a host integrates each gyro sample over an
+// interval, and a one-sample spike of ~1800 deg/s integrates to a different fraction of the
+// rotation on every consumer's clock.
+static bool clSimInjection;   // a 0x21 frame was injected: the sensors come from a simulator
+
+static void customLinkApplyAttitudeInc(const clPayloadHostImuInc_t *inc)
+{
+    if (inc->magic != CL_HOST_IMU_INC_MAGIC) {
+        return;
+    }
+#if defined(USE_IMU_CALC)
+    // Only an estimated attitude needs the step: with the attitude taken straight from the
+    // simulator (no USE_IMU_CALC) the 0x21 quaternion that precedes this already contains it.
+    imuInsertBodyRotation((timeUs_t)inc->att_us,
+                          inc->inc_cdeg[X] * 0.01f * RAD,
+                          inc->inc_cdeg[Y] * 0.01f * RAD,
+                          inc->inc_cdeg[Z] * 0.01f * RAD);
+#endif
+
+    clPayloadAttitudeInc_t sent;
+    memset(&sent, 0, sizeof(sent));
+    sent.at_us = inc->att_us;
+    sent.inc_cdeg[X] = inc->inc_cdeg[X];
+    sent.inc_cdeg[Y] = inc->inc_cdeg[Y];
+    sent.inc_cdeg[Z] = inc->inc_cdeg[Z];
+    customLinkSendFrame(CUSTOM_LINK_MSG_FC_ATTITUDE_INC, &sent, sizeof(sent));
+}
 #define CL_SIM_QUAT_SCALE       16384.0f
 
 static void customLinkInjectImu(const clPayloadHostImu_t *imu)
@@ -560,15 +591,106 @@ static void customLinkInjectImu(const clPayloadHostImu_t *imu)
 #endif
 }
 
+#ifdef SIMULATOR_BUILD
+// [RTHDBG] diagnostics + deterministic GNSS-outage injection.
+// SITL_RTH_TRACE=1 enables the periodic stderr snapshots (estimator/GPS/env
+// gate state) that localize one-key-RTH degradations in sitl.log; absent the
+// variable the prints are silent. SITL_GPS_DROPOUT="<delay_s>,<duration_s>":
+// counted from the real handover into the rescue plan, GPS publishing is
+// suspended for <duration_s> — the real-receiver-death model (no solutions at
+// all: feeder counter freezes, the FC GPS layer must ride through on its own
+// timeouts).
+#include <stdio.h>
+#include <stdlib.h>
+static bool rthDbgTraceEnabled(void)
+{
+    static int enabled = -1;
+    if (enabled < 0) {
+        enabled = (getenv("SITL_RTH_TRACE") != NULL) ? 1 : 0;
+    }
+    return enabled != 0;
+}
+
+static bool rthDbgDropoutConfig(void)
+{
+    static int cfgState = -1;      // -1 unread, 0 disabled, 1 enabled
+    static uint32_t delayMs, durationMs;
+    if (cfgState < 0) {
+        cfgState = 0;
+        const char *spec = getenv("SITL_GPS_DROPOUT");
+        if (spec != NULL) {
+            double delayS = 0.0, durS = 0.0;
+            if (sscanf(spec, "%lf,%lf", &delayS, &durS) == 2 && durS > 0.0) {
+                delayMs = (uint32_t)(delayS * 1000.0);
+                durationMs = (uint32_t)(durS * 1000.0);
+                cfgState = 1;
+                fprintf(stderr, "[RTHDBG] DROPOUT armed: rescue+%lums for %lums\n",
+                    (unsigned long)delayMs, (unsigned long)durationMs);
+            }
+        }
+    }
+    if (cfgState == 0) {
+        return false;
+    }
+    static uint32_t rescueStartMs = 0;
+    static bool wasRescueFlying = false;
+    const uint32_t nowMs = millis();
+    // Edge-trigger on the real handover into the rescue plan: the executor
+    // owns the craft AND host authority is stripped (OFFBOARD gone). A rescue
+    // staged at arm while the host mission still flies must not start the
+    // dropout clock - it is not the one-key RTH handover under test.
+    const bool rescueFlying = flightPlanNavIsRescuePlanActive() && !FLIGHT_MODE(OFFBOARD_MODE);
+    if (rescueFlying && !wasRescueFlying) {
+        rescueStartMs = nowMs;
+        fprintf(stderr, "[RTHDBG] DROPOUT rescue engaged at ms=%u\n", nowMs);
+    }
+    wasRescueFlying = rescueFlying;
+    if (rescueStartMs == 0) {
+        return false;
+    }
+    const uint32_t since = nowMs - rescueStartMs;
+    const bool inWindow = since >= delayMs && since < delayMs + durationMs;
+    static bool lastInWindow = false;
+    if (inWindow != lastInWindow) {
+        lastInWindow = inWindow;
+        fprintf(stderr, "[RTHDBG] DROPOUT %s at ms=%u (rescue+%ums)\n",
+            inWindow ? "START" : "END", nowMs, since);
+    }
+    return inWindow;
+}
+
+static void rthDbgEnvGate(bool published, uint8_t fix, uint8_t sats)
+{
+    if (!rthDbgTraceEnabled()) {
+        return;
+    }
+    static uint32_t lastMs, passed, blocked;
+    passed += published;
+    blocked += !published;
+    const uint32_t nowMs = millis();
+    if (nowMs - lastMs >= 1000) {
+        lastMs = nowMs;
+        fprintf(stderr, "[RTHDBG] ENV ms=%u passed=%u blocked=%u (last fix=%u sats=%u)\n",
+            nowMs, passed, blocked, fix, sats);
+    }
+}
+#endif
+
 static void customLinkInjectEnv(const clPayloadHostEnv_t *env)
 {
+#if defined(SIMULATOR_BUILD) && defined(USE_VIRTUAL_GPS)
+    const bool gpsOutage = rthDbgDropoutConfig();
+#elif defined(USE_VIRTUAL_GPS)
+    const bool gpsOutage = false;
+#endif
 #if defined(USE_VIRTUAL_BARO)
     if (env->baro_pa != 0) {
         virtualBaroSet((int32_t)env->baro_pa, env->temp_cdeg);
     }
 #endif
 #if defined(USE_VIRTUAL_GPS)
-    if (env->fix != 0 && env->sats != 0) {
+    const bool publishGps = !gpsOutage && env->fix != 0 && env->sats != 0;
+    if (publishGps) {
         const double latitude = (double)env->lat_e7 / 1e7;
         const double longitude = (double)env->lon_e7 / 1e7;
         const double altitude = (double)env->alt_msl_cm / 100.0;
@@ -580,7 +702,16 @@ static void customLinkInjectEnv(const clPayloadHostEnv_t *env)
         const double course = (double)env->course_cdeg / 100.0;
         setVirtualGPS(latitude, longitude, altitude, speed, speed3D, course, velN, velE, velD);
         setVirtualGPSSatellites(env->sats);
+    } else if (!gpsOutage) {
+        // The feeder is alive but reports no fix/satellites: publish the
+        // condition (drops the FC's fix state promptly, real-receiver parity)
+        // instead of silently swallowing the frame and letting the fix linger
+        // until the 2.5 s link timeout while the position estimator starves.
+        setVirtualGPSNoFix();
     }
+#ifdef SIMULATOR_BUILD
+    rthDbgEnvGate(publishGps, env->fix, env->sats);
+#endif
 #endif
 }
 
@@ -652,9 +783,15 @@ static void customLinkProcessUplinkFrame(const clFrame_t *frame, timeUs_t t2Us)
 #ifdef SIMULATOR
     case CUSTOM_LINK_MSG_HOST_IMU: {
         clPayloadHostImu_t imu;
-        if (frame->len == sizeof(imu)) {
+        if (frame->len == sizeof(imu) || frame->len == sizeof(imu) + sizeof(clPayloadHostImuInc_t)) {
             memcpy(&imu, frame->payload, sizeof(imu));
             customLinkInjectImu(&imu);
+            clSimInjection = true;
+            if (frame->len > sizeof(imu)) {
+                clPayloadHostImuInc_t inc;
+                memcpy(&inc, frame->payload + sizeof(imu), sizeof(inc));
+                customLinkApplyAttitudeInc(&inc);
+            }
             CL_STAT_INC(clStatImu);
         }
         break;
@@ -887,20 +1024,30 @@ void customLinkTaskFast(timeUs_t currentTimeUs)
     // intrinsic to ZYX euler, not a fixable bug. Snapshotting q here is the
     // same lock-free class as the previous attitude.values reads (single
     // writer in the gyro task, 32-bit aligned floats).
-    clPayloadFast_t fast;
-    memset(&fast, 0, sizeof(fast));
-    fast.ts_us = (uint32_t)currentTimeUs;
+    uint8_t fastBuf[sizeof(clPayloadFast_t) + sizeof(clPayloadFastAttTs_t)];
+    clPayloadFast_t *fast = (clPayloadFast_t *)fastBuf;
+    memset(fastBuf, 0, sizeof(fastBuf));
+    fast->ts_us = (uint32_t)currentTimeUs;
     for (int axis = 0; axis < XYZ_AXIS_COUNT; axis++) {
-        fast.gyro[axis] = clScaleFloat(gyro.gyroADCf[axis], 10.0f);                 // 0.1 deg/s
-        fast.acc[axis] = clScaleFloat(acc.accADC.v[axis] * 1000.0f / acc.dev.acc_1G, 1.0f); // 1 mg
+        fast->gyro[axis] = clScaleFloat(gyro.gyroADCf[axis], 10.0f);                 // 0.1 deg/s
+        fast->acc[axis] = clScaleFloat(acc.accADC.v[axis] * 1000.0f / acc.dev.acc_1G, 1.0f); // 1 mg
     }
     quaternion_t qAtt;
     getQuaternion(&qAtt);
     const float qIn[4] = { qAtt.w, qAtt.x, qAtt.y, qAtt.z };
     int16_t quatWire[4];
     clQuatEncodeEnu(qIn, quatWire);
-    memcpy(fast.quat, quatWire, sizeof(fast.quat));   // packed: memcpy only
-    customLinkSendFrame(CUSTOM_LINK_MSG_FC_FAST, &fast, sizeof(fast));
+    memcpy(fast->quat, quatWire, sizeof(fast->quat));   // packed: memcpy only
+    uint8_t fastLen = sizeof(clPayloadFast_t);
+#ifdef SIMULATOR
+    if (clSimInjection) {
+        // simulator sessions: when this attitude was last updated (clPayloadFastAttTs_t)
+        clPayloadFastAttTs_t *att = (clPayloadFastAttTs_t *)(fastBuf + sizeof(clPayloadFast_t));
+        att->att_us = (uint32_t)imuGetAttitudeUpdateTime();
+        fastLen += sizeof(clPayloadFastAttTs_t);
+    }
+#endif
+    customLinkSendFrame(CUSTOM_LINK_MSG_FC_FAST, fastBuf, fastLen);
 
     // Roll/pitch angles for the rate envelope, derived from the same snapshot
     // with the IMU's own euler extraction: numerically identical to

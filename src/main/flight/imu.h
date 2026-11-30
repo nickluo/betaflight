@@ -82,6 +82,7 @@ void getQuaternion(quaternion_t * q);
 void imuUpdateAttitude(timeUs_t currentTimeUs);
 
 void imuInit(void);
+timeUs_t imuGetAttitudeUpdateTime(void);   // when the attitude solution was last updated
 
 #if ENABLE_SIMULATOR
 void imuSetAttitudeRPY(float roll, float pitch, float yaw);  // in deg
@@ -89,6 +90,14 @@ void imuSetAttitudeQuat(float w, float x, float y, float z);
 #if ENABLE_SIMULATOR_IMU_SYNC
 void imuSetHasNewData(uint32_t dt);
 #endif
+#endif
+
+// Also built for the unit tests (there is no simulator there to exercise it).
+#if ENABLE_SIMULATOR || defined(UNIT_TEST)
+// A rotation the body made in one step that the gyro did not carry (a simulator ground lock):
+// rotation vector in rad, body axes at the attitude time atUs. Inserted into the attitude
+// solution at that time - between the attitude task's updates around it - once.
+void imuInsertBodyRotation(timeUs_t atUs, float rx, float ry, float rz);
 #endif
 
 bool imuQuaternionHeadfreeOffsetSet(void);

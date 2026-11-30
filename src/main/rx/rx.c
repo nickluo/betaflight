@@ -233,13 +233,24 @@ void rxUpdateUdpChannels(const uint16_t *channels, uint8_t channelCount)
 // RC source arbitration: while the native UDP RC bridge (the simulator's
 // port 9004, fed e.g. by a host joystick tool) is streaming, the custom-link
 // HOST_RC injector defers to it, because both write this shared channel
-// latch and the last writer wins per frame. The freshness window is shorter
-// than RXLOSS_TRIGGER_INTERVAL (150 ms) so handing control back to the
-// custom-link stream when the bridge stops completes before RX loss fires.
+// latch and the last writer wins per frame.
+//
+// Window choice: the fallback frame carries "all switches low", so the moment
+// it is accepted the FC sees the pilot ARM switch drop (pilotDisarm latch:
+// host authority revoked, an OFFBOARD mission ends). A short window therefore
+// turns any feeder hiccup into a lost mission: a Python sender thread stalled
+// for 150 ms dismissed an AirSim intercept mid-flight (reproduced 2026-11-25
+// by SIGSTOPping the sender for 150 ms: six fallback frames, then DISMISS).
+// The FC already bridges short RC outages itself - after RXLOSS_TRIGGER_INTERVAL
+// it holds the last valid channels for MAX_INVALID_PULSE_TIME_MS - so the
+// handover is placed inside that hold: a gap shorter than the window changes
+// nothing, and a bridge that really stopped is still replaced well before the
+// held channels fall to their failsafe values (150 + 300 ms after its last
+// packet) and long before failsafe stage 2.
 // The unsigned subtraction is millis()-rollover safe; lastFrameMs == 0 also
-// reads fresh during the first 100 ms after boot, which is harmless (the
+// reads fresh during the first window after boot, which is harmless (the
 // custom-link transport is never up that early).
-#define UDP_BRIDGE_RC_FRESH_MS 100
+#define UDP_BRIDGE_RC_FRESH_MS MAX_INVALID_PULSE_TIME_MS
 
 static uint32_t udpBridgeRcLastFrameMs;
 

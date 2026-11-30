@@ -48,6 +48,10 @@
 
 #include "io/gps.h"
 #include "io/gps_virtual.h"
+#if defined(SIMULATOR_BUILD) && defined(USE_VIRTUAL_GPS)
+// [RTHDBG] temporary instrumentation
+#include <stdio.h>
+#endif
 
 #if ENABLE_DRONECAN
 #include "io/dronecan/dronecan_gnss.h"
@@ -1592,6 +1596,31 @@ void gpsUpdate(timeUs_t currentTimeUs)
 
     DEBUG_SET(DEBUG_GPS_CONNECTION, 4, (gpsData.state * 100 + gpsData.state_position));
     DEBUG_SET(DEBUG_GPS_CONNECTION, 6, gpsData.ackState);
+
+#if defined(SIMULATOR_BUILD) && defined(USE_VIRTUAL_GPS)
+    // [RTHDBG] one-key-RTH diagnostics (SITL only), gated by SITL_RTH_TRACE=1
+    {
+        static int dbgEnabled = -1;
+        if (dbgEnabled < 0) {
+            dbgEnabled = (getenv("SITL_RTH_TRACE") != NULL) ? 1 : 0;
+        }
+        static gpsState_e lastDbgState = GPS_STATE_UNKNOWN;
+        static uint16_t lastDbgStamp = 0;
+        static uint32_t lastDbgMs;
+        static uint8_t lastDbgFix = 255;
+        if (dbgEnabled
+            && (gpsData.state != lastDbgState || currentGpsStamp != lastDbgStamp
+                || (gpsData.now - lastDbgMs) >= 500 || lastDbgFix != (STATE(GPS_FIX) ? 1 : 0))) {
+            lastDbgState = gpsData.state; lastDbgStamp = currentGpsStamp;
+            lastDbgMs = gpsData.now; lastDbgFix = STATE(GPS_FIX) ? 1 : 0;
+            fprintf(stderr, "[RTHDBG] GPS ms=%u state=%d stamp=%u navAgeMs=%ld fix=%d sens=%d numSat=%u vcount=%u\n",
+                gpsData.now, gpsData.state, currentGpsStamp,
+                (long)(gpsData.now - gpsData.lastNavMessage),
+                STATE(GPS_FIX) ? 1 : 0, sensors(SENSOR_GPS) ? 1 : 0, gpsSol.numSat,
+                getVirtualGPSUpdateCount());
+        }
+    }
+#endif
 
     if (sensors(SENSOR_GPS)) {
         updateGpsIndicator(currentTimeUs);

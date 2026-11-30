@@ -70,6 +70,19 @@ void setVirtualGPSSatellites(uint8_t numSat)
     __atomic_store_n(&gpsVirtualData.numSat, numSat, __ATOMIC_RELEASE);
 }
 
+void setVirtualGPSNoFix(void)
+{
+    // A feeder reporting "no fix" must not be silently swallowed: publish the
+    // condition so the FC's GPS layer drops the fix on its next 10 Hz tick
+    // (numSat <= 3 fails the fix gate) exactly like a real receiver reporting
+    // a no-fix solution. The last position stays published (real receivers
+    // hold their last fix while regenerating) and the update counter advances,
+    // so link-freshness bookkeeping stays truthful.
+    __atomic_store_n(&gpsVirtualData.numSat, 0, __ATOMIC_RELEASE);
+    const uint32_t next = __atomic_load_n(&updateCount, __ATOMIC_RELAXED) + 1;
+    __atomic_store_n(&updateCount, next, __ATOMIC_RELEASE);
+}
+
 void getVirtualGPS(gpsSolutionData_t *gpsSolData)
 {
     *gpsSolData = gpsVirtualData;

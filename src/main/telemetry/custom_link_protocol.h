@@ -60,6 +60,7 @@ typedef enum {
     CUSTOM_LINK_MSG_FC_ODOMETRY    = 0x14,   // 100 Hz ARM-relative ENU odometry
     CUSTOM_LINK_MSG_FC_CLI         = 0x15,   // CLI setting read/write response (chunked)
     CUSTOM_LINK_MSG_FC_ESC_TELEMETRY = 0x16, // 100 Hz bidir-DShot ESC eRPM per motor
+    CUSTOM_LINK_MSG_FC_ATTITUDE_INC = 0x17,  // simulator only: attitude increment just applied
     CUSTOM_LINK_MSG_HOST_CONTROL   = 0x20,   // 100-200 Hz control setpoints
     CUSTOM_LINK_MSG_HOST_IMU       = 0x21,   // >=200 Hz simulator IMU injection (SITL)
     CUSTOM_LINK_MSG_HOST_ENV       = 0x22,   // 10-50 Hz simulator baro/GPS injection (SITL)
@@ -84,6 +85,15 @@ typedef struct __attribute__((packed)) {
                                 // no +/-90 deg pitch singularity. Level nose
                                 // north encodes as (11585,0,0,11585).
 } clPayloadFast_t;
+
+// Optional 4-byte trailer of a 0x10 frame (frame length 28), simulator sessions with 0x21
+// injection only: the controller clock reading of the attitude solution's last update. The
+// attitude task runs at 100 Hz and this 200 Hz task reports it, so on alternate frames the
+// attitude is one sensor-task period old: a host that compares it with the simulator truth
+// needs that time to compare like with like.
+typedef struct __attribute__((packed)) {
+    uint32_t att_us;            // controller micros() of the last attitude update
+} clPayloadFastAttTs_t;
 
 // 0x11 - 100 Hz barometer, temperature, RC channels and link quality (47 bytes)
 typedef struct __attribute__((packed)) {
@@ -269,6 +279,27 @@ typedef struct __attribute__((packed)) {
     int16_t acc[3];             // body specific force, 1 mg (level: z = +1000)
     int16_t quat[4];            // attitude quaternion w/x/y/z, x 16384
 } clPayloadHostImu_t;
+
+// Optional trailer of a 0x21 frame: 12 bytes after clPayloadHostImu_t (frame length 36).
+// A rotation of the body that the frame's gyro does NOT carry because the simulator applied
+// it in one step (collision ground lock, kinematics lock): the simulator's IMU reports only
+// the kinematics twist. The rotation is DATED - it is the one missing at the attitude time
+// att_us, in the body frame of that time - and the controller inserts it into its attitude
+// solution at that time, once and exactly, not through the rate loop, and tells the host
+// with a 0x17 frame. The gyro fields of every 0x21 and 0x10 frame stay the plain twist.
+typedef struct __attribute__((packed)) {
+    uint32_t att_us;            // controller clock: the attitude time it belongs to (a 0x10 trailer att_us)
+    int16_t inc_cdeg[3];        // rotation vector, 0.01 deg, body axes at that time (same as gyro)
+    uint16_t magic;             // CL_HOST_IMU_INC_MAGIC
+} clPayloadHostImuInc_t;
+#define CL_HOST_IMU_INC_MAGIC   0xA17CU
+
+// 0x17 - an attitude increment was inserted into the controller's attitude solution (12 bytes)
+typedef struct __attribute__((packed)) {
+    uint32_t at_us;             // controller clock: the attitude time it belongs to; a strapdown integrator inserts it there
+    int16_t inc_cdeg[3];        // the rotation, 0.01 deg, body axes at that time (same as gyro)
+    int16_t reserved;           // 0
+} clPayloadAttitudeInc_t;
 
 // 0x22 - simulator environment injection (34 bytes)
 typedef struct __attribute__((packed)) {

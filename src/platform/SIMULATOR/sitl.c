@@ -694,28 +694,47 @@ uint64_t millis64_real(void)
     return 1.0e3*((ts.tv_sec + (ts.tv_nsec*1.0e-9)) - (start_time.tv_sec + (start_time.tv_nsec*1.0e-9)));
 }
 
+// Simulated time: the monotonic clock scaled by simRate, accumulated in nanoseconds.
+// Several SITL threads call these (scheduler tasks, TCP/UDP workers), so the accumulators
+// must tolerate interleaved calls. The previous plain "out += (now - last) * simRate;
+// last = now" let a thread whose clock reading predated another thread's update add a
+// NEGATIVE delta: in double arithmetic that is 2^64 - delta, the sum leaves the uint64
+// range and the (undefined) conversion restarted the clock from zero - in flight
+// (AirSim RTH, 2026-11-25: millis() went 67831 -> 0 while micros() ran on; the virtual
+// GPS rate limiter then waited 68 s and the position estimate timed out, descent latched
+// 68 m from home). `last` now only ever moves forward (compare-and-swap) and every
+// interval is added exactly once, so no delta is ever negative.
+// Regression test: src/test/sitl/sitl_timebase_race_test.c.
+static uint64_t simClockNanos(uint64_t *last, uint64_t *out)
+{
+    const uint64_t now = nanos64_real();
+    uint64_t prev = __atomic_load_n(last, __ATOMIC_ACQUIRE);
+
+    while (now > prev) {
+        const uint64_t delta = (uint64_t)((double)(now - prev) * simRate);
+        if (__atomic_compare_exchange_n(last, &prev, now, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            __atomic_fetch_add(out, delta, __ATOMIC_RELAXED);
+            break;
+        }
+    }
+
+    return __atomic_load_n(out, __ATOMIC_ACQUIRE);
+}
+
 uint64_t micros64(void)
 {
     static uint64_t last = 0;
     static uint64_t out = 0;
-    uint64_t now = nanos64_real();
 
-    out += (now - last) * simRate;
-    last = now;
-
-    return out / 1000;
+    return simClockNanos(&last, &out) / 1000;
 }
 
 uint64_t millis64(void)
 {
     static uint64_t last = 0;
     static uint64_t out = 0;
-    uint64_t now = nanos64_real();
 
-    out += (now - last) * simRate;
-    last = now;
-
-    return out / (1000 * 1000);
+    return simClockNanos(&last, &out) / (1000 * 1000);
 }
 
 uint32_t micros(void)

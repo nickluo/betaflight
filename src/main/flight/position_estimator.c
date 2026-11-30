@@ -92,6 +92,15 @@
 
 // Timeout: if no measurement for this long, mark invalid
 #define MEASUREMENT_TIMEOUT_US  2000000  // 2 seconds
+// XY-specific staleness window. Deliberately longer than the GPS layer's own
+// link-timeout (GPS_TIMEOUT_MS, 2.5 s) so a dropping GPS solution first shows
+// up as an honest fix loss in the GPS state machine, and only then - if the
+// outage outlives it - as an invalid XY estimate. While the window runs the
+// Kalman filters coast on the IMU, riding through brief GNSS dropouts and
+// feeder hiccups without tearing down position-estimate consumers (the
+// rescue plan aborts on XY invalidity, so a 2 s snap-false mid-RTH turns a
+// recoverable outage into a landing far from home).
+#define MEASUREMENT_TIMEOUT_XY_US  3000000  // 3 seconds
 
 #define RANGEFINDER_MIN_ALT_CM  10
 
@@ -609,13 +618,52 @@ static void crossCalibrateOffsets(sensorCalEntry_t *sources, int count, float kf
     }
 }
 
+#ifdef SIMULATOR_BUILD
+// [RTHDBG] one-key-RTH diagnostics (SITL only), gated by SITL_RTH_TRACE=1
+#include <stdio.h>
+#include <stdlib.h>
+static void rthDbgEstimator(bool wantXY, bool validXY, bool validZ, timeUs_t nowUs)
+{
+    static int enabled = -1;
+    if (enabled < 0) {
+        enabled = (getenv("SITL_RTH_TRACE") != NULL) ? 1 : 0;
+    }
+    if (!enabled) {
+        return;
+    }
+    static bool lastWant = true, lastEn = true, lastValid = true;
+    static timeUs_t lastSnapUs;
+    const bool en = xyEnabled;
+    const bool edge = (wantXY != lastWant) || (en != lastEn) || (validXY != lastValid);
+    if (edge || cmpTimeUs(nowUs, lastSnapUs) >= 200000) {
+        lastSnapUs = nowUs;
+        fprintf(stderr, "[RTHDBG] EST ms=%u want=%d en=%d validXY=%d validZ=%d measAgeMs=%ld armOrigin=%d poshold=%d gpsrescue=%d fix=%d sens=%d armed=%d\n",
+            (unsigned)(nowUs / 1000), wantXY, en, validXY, validZ,
+            lastXYMeasurementUs ? (long)(cmpTimeUs(nowUs, lastXYMeasurementUs) / 1000) : -1,
+            gpsArmLocationSet,
+            FLIGHT_MODE(POS_HOLD_MODE), FLIGHT_MODE(GPS_RESCUE_MODE),
+            STATE(GPS_FIX), sensors(SENSOR_GPS), ARMING_FLAG(ARMED) ? 1 : 0);
+        lastWant = wantXY; lastEn = en; lastValid = validXY;
+    }
+}
+#endif
+
 void positionEstimatorUpdate(void)
 {
     const timeUs_t nowUs = micros();
     const float dt = HZ_TO_INTERVAL(TASK_ALTITUDE_RATE_HZ);
 
     const bool wantXY = positionEstimatorWantXYFusion();
-    if (wantXY != xyEnabled) {
+    // Coast through brief fusion-source dropouts (fix dip, mode-bit glitch,
+    // feeder hiccup): while XY measurements are still fresh the filters keep
+    // predicting on the IMU and xyEnabled stays latched. This both keeps
+    // validity measurement-age-based (a single wantXY-false tick no longer
+    // snaps isValidXY false) and defers the hard re-init - which zeroes the
+    // estimate, discards velocity state and recaptures the GPS origin at the
+    // current position - until measurements have actually gone stale.
+    const bool xyMeasFresh = lastXYMeasurementUs > 0 &&
+        cmpTimeUs(nowUs, lastXYMeasurementUs) < MEASUREMENT_TIMEOUT_XY_US;
+    if (wantXY != xyEnabled && (wantXY || !xyMeasFresh)) {
         positionEstimatorEnableXY(wantXY);
     }
 
@@ -660,12 +708,16 @@ void positionEstimatorUpdate(void)
     // Validity: based on recent measurement updates
     if (xyEnabled) {
         estimate.isValidXY = (lastXYMeasurementUs > 0) &&
-                             (cmpTimeUs(nowUs, lastXYMeasurementUs) < MEASUREMENT_TIMEOUT_US);
+                             (cmpTimeUs(nowUs, lastXYMeasurementUs) < MEASUREMENT_TIMEOUT_XY_US);
     } else {
         estimate.isValidXY = false;
     }
     estimate.isValidZ = (lastZMeasurementUs > 0) &&
                         (cmpTimeUs(nowUs, lastZMeasurementUs) < MEASUREMENT_TIMEOUT_US);
+
+#ifdef SIMULATOR_BUILD
+    rthDbgEstimator(wantXY, estimate.isValidXY, estimate.isValidZ, nowUs);
+#endif
 
     // Trust: derived from position covariance (lower variance = higher trust)
     // Map variance to 0-1: trust = 1 / (1 + variance/scale)

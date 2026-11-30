@@ -144,10 +144,18 @@ int main(int argc, char * argv[])
     return 0;
 }
 
+#if defined(SIMULATOR_BUILD)
+void schedulerSimPrint(void);
+#endif
+
 void FAST_CODE run(void)
 {
     while (true) {
         scheduler();
+
+#if defined(SIMULATOR_BUILD)
+        schedulerSimPrint();   // a pending scheduler trace (scheduler.c, SCHEDDBG): printed here, not in the scheduler
+#endif
 
 #if defined(RUN_LOOP_DELAY_US) && RUN_LOOP_DELAY_US > 0
         delayMicroseconds_real(RUN_LOOP_DELAY_US);

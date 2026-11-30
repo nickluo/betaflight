@@ -33,6 +33,7 @@
 #include "pg/pg.h"
 #include "pg/pg_ids.h"
 
+#include "common/time.h"
 #include "drivers/time.h"
 
 #include "fc/runtime_config.h"
@@ -639,6 +640,38 @@ static void imuComputeQuaternionFromRPY(quaternionProducts *quatProd, int16_t in
 }
 #endif
 
+// When the attitude solution was last updated (the attitude task's currentTimeUs); reported to
+// the simulator host with the 0x10 frame so that it compares the attitude with the truth at
+// the attitude's own time.
+static timeUs_t attitudeUpdateTimeUs;
+
+#if ENABLE_SIMULATOR || defined(UNIT_TEST)
+// The attitude task's last few updates (when, and by what each turned the solution): a dated
+// rotation goes in between them, where it belongs (imuInsertBodyRotation).
+#define ATTITUDE_STEP_HISTORY 8
+
+static void imuQuaternionMultiplication(const quaternion_t *q1, const quaternion_t *q2, quaternion_t *result);
+
+static struct {
+    timeUs_t timeUs;        // attitude time after the update
+    quaternion_t step;      // the body rotation that update added
+} attitudeSteps[ATTITUDE_STEP_HISTORY];
+STATIC_UNIT_TESTED unsigned attitudeStepCount, attitudeStepNext;   // ring: next slot to write
+
+// Called by the attitude task with the solution as it was before the update.
+STATIC_UNIT_TESTED void imuRecordAttitudeStep(timeUs_t timeUs, const quaternion_t *before)
+{
+    // q = before * step
+    const quaternion_t inverse = { { before->w, -before->x, -before->y, -before->z } };
+    attitudeSteps[attitudeStepNext].timeUs = timeUs;
+    imuQuaternionMultiplication(&inverse, &q, &attitudeSteps[attitudeStepNext].step);
+    attitudeStepNext = (attitudeStepNext + 1) % ATTITUDE_STEP_HISTORY;
+    if (attitudeStepCount < ATTITUDE_STEP_HISTORY) {
+        attitudeStepCount++;
+    }
+}
+#endif
+
 #if ENABLE_SIMULATOR && !defined(USE_IMU_CALC)
 static void imuCalculateEstimatedAttitude(timeUs_t currentTimeUs)
 {
@@ -709,6 +742,7 @@ static void imuCalculateEstimatedAttitude(timeUs_t currentTimeUs)
     previousIMUUpdateTime = currentTimeUs;
 #endif
     const float dt = deltaT * 1e-6f;
+    attitudeUpdateTimeUs = currentTimeUs;
 
     // *** magnetometer based error estimate ***
     bool useMag = false;   // mag will suppress GPS correction
@@ -774,12 +808,18 @@ static void imuCalculateEstimatedAttitude(timeUs_t currentTimeUs)
     }
 
     const bool useAcc = imuIsAccelerometerHealthy(); // all smoothed accADC values are within 10% of 1G
+#if ENABLE_SIMULATOR || defined(UNIT_TEST)
+    const quaternion_t qBefore = q;
+#endif
     imuMahonyAHRSupdate(dt,
                         DEGREES_TO_RADIANS(gyroAverage[X]), DEGREES_TO_RADIANS(gyroAverage[Y]), DEGREES_TO_RADIANS(gyroAverage[Z]),
                         useAcc, acc.accADC.x, acc.accADC.y, acc.accADC.z,
                         magErr, cogErr,
                         imuCalcKpGain(currentTimeUs, useAcc, gyroAverage));
 
+#if ENABLE_SIMULATOR || defined(UNIT_TEST)
+    imuRecordAttitudeStep(currentTimeUs, &qBefore);
+#endif
     imuUpdateEulerAngles();
 }
 
@@ -800,6 +840,12 @@ static int calculateThrottleAngleCorrection(void)
         angle = 900;
     }
     return lrintf(throttleAngleValue * sin_approx(angle / (900.0f * M_PIf / 2.0f)));
+}
+
+timeUs_t imuGetAttitudeUpdateTime(void)
+{
+    // Attitude taken straight from the simulator: there is no estimator update to date.
+    return attitudeUpdateTimeUs != 0 ? attitudeUpdateTimeUs : micros();
 }
 
 void imuUpdateAttitude(timeUs_t currentTimeUs)
@@ -854,6 +900,61 @@ void getQuaternion(quaternion_t *quat)
    quat->y = q.y;
    quat->z = q.z;
 }
+
+#if ENABLE_SIMULATOR || defined(UNIT_TEST)
+void imuInsertBodyRotation(timeUs_t atUs, float rx, float ry, float rz)
+{
+    // A rotation the body made in one step, too fast for any controller to react to, that the
+    // injected gyro did not carry (the simulator's collision ground lock and kinematics lock
+    // move the attitude without a twist). The simulator link hands it over as a rotation
+    // vector dated at an attitude time (0x21 trailer, custom_link.c): a body rotation only
+    // means something in the body frame of one instant, and the body keeps turning while the
+    // frame is in flight. So it goes in at that time, between the attitude task's updates:
+    // the solution has since turned by "since", and becomes q * since^-1 * step * since
+    // (what q was then, times the step, times what followed) instead of q * step. Once and
+    // exactly, as a finite rotation rather than a rate through the PID loop.
+    const float norm = sqrtf(sq(rx) + sq(ry) + sq(rz));
+    if (!(norm > 0.0f) || !isfinite(norm)) {
+        return;
+    }
+
+    const float half = 0.5f * norm;
+    const float s = sin_approx(half) / norm;
+    const quaternion_t step = { { cos_approx(half), rx * s, ry * s, rz * s } };
+
+    IMU_LOCK;
+
+    // What the attitude task turned the solution by after atUs, oldest first. Older than
+    // what is remembered: the part that is remembered (best effort).
+    quaternion_t since = { { 1.0f, 0.0f, 0.0f, 0.0f } };
+    for (unsigned i = 0; i < attitudeStepCount; i++) {
+        const unsigned index = (attitudeStepNext + ATTITUDE_STEP_HISTORY - attitudeStepCount + i) % ATTITUDE_STEP_HISTORY;
+        // cmpTimeUs: both times are 32-bit micros(), and the ring may straddle their wrap
+        if (cmpTimeUs(attitudeSteps[index].timeUs, atUs) > 0) {
+            imuQuaternionMultiplication(&since, &attitudeSteps[index].step, &since);
+        }
+    }
+
+    const quaternion_t buffer = q;
+    const quaternion_t inverse = { { since.w, -since.x, -since.y, -since.z } };
+    quaternion_t turned;
+    imuQuaternionMultiplication(&buffer, &inverse, &turned);
+    imuQuaternionMultiplication(&turned, &step, &turned);
+    imuQuaternionMultiplication(&turned, &since, &turned);
+    q = turned;
+
+    const float recipNorm = invSqrt(sq(q.w) + sq(q.x) + sq(q.y) + sq(q.z));
+    q.w *= recipNorm;
+    q.x *= recipNorm;
+    q.y *= recipNorm;
+    q.z *= recipNorm;
+
+    imuComputeRotationMatrix();
+    imuUpdateEulerAngles();
+
+    IMU_UNLOCK;
+}
+#endif
 
 #if ENABLE_SIMULATOR
 void imuSetAttitudeRPY(float roll, float pitch, float yaw)
@@ -915,7 +1016,7 @@ bool imuQuaternionHeadfreeOffsetSet(void)
     }
 }
 
-static void imuQuaternionMultiplication(quaternion_t *q1, quaternion_t *q2, quaternion_t *result)
+static void imuQuaternionMultiplication(const quaternion_t *q1, const quaternion_t *q2, quaternion_t *result)
 {
     const float A = (q1->w + q1->x) * (q2->w + q2->x);
     const float B = (q1->z - q1->y) * (q2->y - q2->z);

@@ -57,7 +57,13 @@ lines. For interactive flight in the repo's physics harness:
 --scenario manual --joystick /dev/input/js0`. While this bridge streams, a
 custom-link HOST_RC (0x23) injector defers to it (see `rxUdpBridgeRcFresh`),
 so it also works alongside an AirSim/custom-link host without the two RC
-sources fighting.
+sources fighting. The handover itself waits one FC hold period
+(`UDP_BRIDGE_RC_FRESH_MS` = `MAX_INVALID_PULSE_TIME_MS`, 300 ms): a sender
+stall shorter than that is bridged by the FC holding the last valid channels,
+because the fallback 0x23 frame carries every switch low and would otherwise
+read as the pilot dropping the ARM switch (host authority revoked, an
+OFFBOARD mission dismissed). `python3 src/test/sitl/sitl_rc_handover_test.py`
+checks the ownership and the handover timing.
 
 `sitl_joystick.py` is the shared source of the channel indices and CLI table:
 ARM is AUX3, not AUX1. The dial's positions are ACRO / ANGLE / HORIZON /
@@ -68,9 +74,111 @@ initial device-state events; it no longer toggles on each press. AUX2 high
 requests OFFBOARD; AUX4 remains an unbound Trigger.
 For AirSim, also enable GPS with the VIRTUAL provider, set `trust_mag = ON`
 and use the appropriate `ap_hover_throttle` (1211 for the calibrated 2 kg
-F70/HQ7040 frame, with `ap_throttle_min=1050`).
+F70/HQ7040 frame, with `ap_throttle_min=1050`): altitude hold rescales
+1050..2000 us onto the collective throttle, so 1211 is the hover collective
+0.1695, while the firmware default 1275 feeds 1.29 g. The intercept mission
+and `airsim_control_test.py` both set it.
 Apply configuration with SITL stopped, then restart it from the same working
 directory so it loads the updated `eeprom.bin`.
+
+### Attitude continuity with the simulator (simulator builds only)
+
+The simulator moves the attitude without a twist when the vehicle is snapped
+level by a ground collision or frozen by a kinematics lock (the launcher tray
+doing either on 2 of 24 intercept flights left the controller attitude 8-46
+deg off for the rest of the flight). The simulator link closes the gap with a
+DATED ATTITUDE INCREMENT, and nothing goes through the gyro or the rate loop:
+
+- 0x10 frames carry a 4-byte trailer `att_us` (`clPayloadFastAttTs_t`), the
+  controller clock reading of the attitude solution's last update, from the
+  first injected 0x21 frame on. The attitude task runs at 100 Hz against the
+  200 Hz link, so every other frame's attitude is one sensor period old.
+- A 0x21 frame may carry a 12-byte trailer `clPayloadHostImuInc_t`
+  (`att_us`, `inc_cdeg[3]`, magic `0xA17C`): a rotation vector, 0.01 deg, in
+  the body frame AT THAT attitude time. `imuInsertBodyRotation()` puts it into
+  the attitude solution at that time - the controller remembers its last
+  eight attitude updates and inserts it between them (`q * G^-1 * step * G`)
+  - so the result does not depend on when the frame arrived or on how the
+  body turned since. The gyro fields stay the plain twist.
+- The controller then sends 0x17 (`clPayloadAttitudeInc_t`: `at_us`, the same
+  rotation) for every consumer that integrates the 0x10 gyro on its own: the
+  bridge republishes it (`/fpv/attitude_increment`, stamped with `at_us`) and
+  the guidance node inserts it at the same place in its strapdown attitude.
+
+`python3 src/test/sitl/sitl_attitude_increment_test.py` drives that link
+against a real SITL binary: the `att_us` trailer on every 0x10 frame, the 0x17
+announcement of an increment and its effect on the attitude from the next
+frame, trailers with a wrong magic or of another size ignored, and an
+increment dated 80 ms back landing between the attitude task's updates around
+that time (0.05 deg from the dated result, 5 deg from appending it to the
+current attitude).
+
+The simulator side (Cosys-AirSim plugin, `AttitudeGyroCorrector.hpp`) finds
+the unexplained rotation from the truth against the twist, hands it out in
+steps of at most 9.5 deg per frame and closes the loop on the controller's
+own attitude read back from 0x10. Re-issuing the rotation as rate was tried
+first and failed: the attitude task holds each gyro sample for 10 ms, so a
+5 ms burst integrates to 0, 1 or 2 times its rotation, and the rate loop
+answers with saturated motors. Fault injection for the whole chain:
+`airsim_intercept_mission.py --truth-snap T:ROLL:PITCH:YAW` and
+`tools/airsim_diag/attitude_error.py`.
+
+### Realtime task pacing: the gyro, filtering and PID tasks (simulator builds only)
+
+`scheduler()` runs the gyro, filtering and PID tasks only at a gyro period
+boundary (1 ms here: the virtual gyro reports 1 kHz). The boundary is kept
+relative to their last run, and when a pass is more than a period late the
+recovery only pushes it ahead by whole periods, i.e. up to one period into the
+future; the realtime tasks then wait for it and lower priority tasks run
+first. On a flight controller a pass is a few microseconds, so that wait is
+one spin of the loop. In SITL `run()` sleeps between passes: a pass is about
+100 us, and after one pass that took more than about two periods (the OS
+descheduling the thread for a few ms) every later pass is late again. From
+then on the realtime tasks only ran when the remainder to the pushed-on
+boundary fell under the loop start (12 us), and passes of ~100 us step over
+those 12 us most of the time: they were starved for 30-800 ms, dozens of times
+per flight, while telemetry, the attitude task and the accelerometer kept
+running. That was the "launch jam": the controller's gyro stood still at its
+last sample with the accelerometer in the same frames moving, the motors kept
+their last outputs (the PID task that writes them was not run; the body turned
+with a constant angular acceleration), and on 2 of 120 acceptance flights the
+vehicle tumbled off the launcher. The simulator's frames were fine throughout.
+
+The gap guard ends it (`scheduler.c`, "Realtime tasks gap guard"), as a
+fallback: a pass that would not run the realtime tasks anyway (the boundary is
+still ahead) but finds them not run for one period counts as a boundary - it
+runs them at once, starts the period grid at its own entry, and goes on to the
+next boundary one period later, so the pass still runs one lower priority task.
+When they run on time nothing changes, and the worst gap is one period plus one
+scheduler pass. The guard is compiled for the unit tests too
+(`scheduler_unittest.cc` `TestRealtimeTaskGapGuard`: not due early, run when a
+period late, the grid starts at that pass, a lower priority task still runs; it
+fails if the grid is started a period late or the task budget is dropped) and
+is not compiled for flight controllers: for `TARGET=STM32F405` the preprocessed
+`scheduler.c` and `main.c` are identical with and without the change.
+
+- `SITL_SCHED_GUARD=0` disables the guard, to reproduce.
+- `SITL_SCHED_TRACE=<ms>` keeps the last 256 scheduler passes and, whenever the
+  realtime tasks were not run for that long, has `run()` print them after the
+  pass (one write; `[SCHEDDBG]`: the gap and the controller time of the resume,
+  then per pass the iteration, the time to the boundary on entry, flags and the
+  task that ran). The controller writes its settings to `sitl.log` first
+  ("[SCHEDDBG] simulator scheduler: ... gap guard on|off ...; starvation trace
+  armed|off", then the threshold), so a recorded flight says which it ran with.
+  Keep the threshold at 5 ms or more: the printing delays the next pass by
+  about a millisecond.
+
+With the guard disabled one flight printed 76 starvations of 22-269 ms (trace
+at 20 ms) and six flights 456 of 10-257 ms (trace at 10 ms), each lining up
+with a frozen run of the controller's gyro; two of them were in the first
+second after the launch. With it enabled (trace at 5 ms) the 30 flights of
+batch `acc8` printed 32, all single scheduler passes of 5-8 ms - a lower
+priority task (GPS, ALTITUDE) or the OS holding the thread for a few ms - each
+followed by a guard run in the very next pass; between them the realtime tasks
+ran on their own boundaries, about 28 natural runs per forced one. The traces
+are read with `drone_interceptor/tools/airsim_diag/sched_trace.py`, which
+places each on the flight's own clock and shows what the controller's gyro did
+over the starved window.
 
 ### note
 betaflight	->	gazebo	`udp://127.0.0.1:9002`
@@ -293,3 +401,25 @@ With ENABLE_RESCUE_PLAN (default on this SITL), the GPS Rescue switch invokes
 a synthesized climb/home/land mission; MSP shows AUTOPILOT+ALTHOLD+POSHOLD
 instead of the legacy GPS_RESCUE flight-mode bit. Loss of GPS/home can cause
 degraded landing rather than return. The 8 m profile is not for real aircraft.
+
+### SITL_GPS_DROPOUT: deterministic GNSS outage injection
+
+Setting the environment variable `SITL_GPS_DROPOUT="<delay_s>,<duration_s>"`
+before starting the SITL binary makes the custom-link env handler suspend GPS
+solution publishing (the real-receiver-death model: no solutions at all, the
+feeder counter freezes, the FC GPS layer must ride through on its own
+timeouts) for `<duration_s>` seconds, counted from the real handover into the
+rescue plan (executor owns the craft and OFFBOARD host authority is stripped).
+Barometer injection is unaffected. Use it to exercise the one-key-RTH
+robustness chain end to end: position-estimate coast, the rescue-plan
+estimator abort grace, the altitude-only fallback descent and the bounded
+re-stage recovery:
+
+    SITL_GPS_DROPOUT="27,8" python3 src/test/sitl/airsim_intercept_mission.py ...
+
+Lifecycle lines (`[RTHDBG] DROPOUT ...`) land in the run's sitl.log. Setting
+`SITL_RTH_TRACE=1` additionally enables periodic `[RTHDBG] EST/GPS/ENV/CORE`
+stderr snapshots (position-estimate validity and staleness, the GPS state
+machine and solution stamp, the env publish gate, and the rescue-switch state
+machine) — the diagnostic surface used to root-cause rescue degradations.
+Without either variable the build behaves exactly as before.

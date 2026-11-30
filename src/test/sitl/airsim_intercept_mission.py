@@ -188,7 +188,6 @@ def apply_interceptor_profile(params, args):
                 # noise-dominated (R_hat = Vc/eta amplifies d_hat noise; the target's
                 # true centripetal accel is 0.78 m/s^2, worth ~1 m/s^2 of ideal bias).
                 "apn_kr": 0.0,
-                "use_estimator_width": False,
                 # Measurement = the IMM-UKF's filtered bearing. Recording: it equals
                 # the raw pixel+pose LOS of the same image to 0.1-0.2 mrad, i.e. the
                 # UKF does not add noise; the raw LOS itself is 5-9 mrad vs truth at

@@ -48,6 +48,8 @@ const int TEST_UPDATE_OSD_TIME = 30;
 extern "C" {
     extern task_t * unittest_scheduler_selectedTask;
     extern uint8_t unittest_scheduler_selectedTaskDynPrio;
+    extern uint8_t schedulerRealtimeMaxGapPeriods;
+    extern uint32_t lastTargetCycles;
     timeDelta_t unittest_scheduler_taskRequiredTimeUs;
     bool taskGyroRan = false;
     bool taskFilterRan = false;
@@ -552,3 +554,69 @@ TEST(SchedulerUnittest, TestGyroTask)
     EXPECT_EQ(static_cast<task_t*>(0), unittest_scheduler_selectedTask);
 }
 
+TEST(SchedulerUnittest, TestRealtimeTaskGapGuard)
+{
+    const uint32_t startTime = 4000;
+    const uint32_t gyroPeriod = TASK_PERIOD_HZ(TEST_GYRO_SAMPLE_HZ);
+
+    schedulerInit();
+    schedulerEnableGyro();
+    for (int taskId = 0; taskId < TASK_COUNT; ++taskId) {
+        setTaskEnabled(static_cast<taskId_e>(taskId), false);
+    }
+    setTaskEnabled(TASK_GYRO, true);
+    setTaskEnabled(TASK_ACCEL, true);
+    schedulerRealtimeMaxGapPeriods = 0;
+
+    // A pass at timeUs: the realtime tasks last ran at gyroLastRunUs, and TASK_ACCEL is overdue
+    const auto pass = [](uint32_t timeUs, uint32_t gyroLastRunUs) {
+        simulatedTime = timeUs;
+        tasks[TASK_GYRO].lastExecutedAtUs = gyroLastRunUs;
+        tasks[TASK_ACCEL].lastExecutedAtUs = timeUs - tasks[TASK_ACCEL].attribute->desiredPeriodUs - 1;
+        resetGyroTaskTestFlags();
+        scheduler();
+    };
+
+    /* The realtime tasks ran on time at startTime: this starts the gap clock */
+    schedulerRealtimeMaxGapPeriods = 1;
+    pass(startTime, startTime - gyroPeriod);
+    EXPECT_TRUE(taskGyroRan);
+
+    /* Less than a period later they are not due, guard or not */
+    for (uint8_t guardOn = 0; guardOn <= 1; guardOn++) {
+        schedulerRealtimeMaxGapPeriods = guardOn;
+        pass(startTime + 100, startTime);
+        EXPECT_FALSE(taskGyroRan);
+    }
+
+    /* Entered more than a gyro period after the realtime tasks last ran, the overrun recovery
+     * pushes the boundary a whole number of periods ahead and the realtime tasks wait for it. In
+     * the simulator every pass is about a tenth of the period and is late again after one pass
+     * that overslept, so they only ran when the remainder to that boundary fell under the loop
+     * start - hundreds of milliseconds later, with the lower priority tasks running all along. */
+    for (uint32_t late = 2 * gyroPeriod + 1; late <= 3 * gyroPeriod; late += gyroPeriod - 1) {
+        /* The scheduler's own pacing: they wait for the pushed-on boundary */
+        schedulerRealtimeMaxGapPeriods = 0;
+        pass(startTime, startTime - gyroPeriod);
+        pass(startTime + late, startTime);
+        EXPECT_FALSE(taskGyroRan);
+
+        /* With the guard the pass counts as the boundary: the realtime tasks run at once ... */
+        schedulerRealtimeMaxGapPeriods = 1;
+        pass(startTime, startTime - gyroPeriod);
+        pass(startTime + late, startTime);
+        EXPECT_TRUE(taskGyroRan);
+        EXPECT_EQ(clockMicrosToCycles(startTime + late), lastTargetCycles);
+        /* ... and the pass goes on to the next boundary one period later, so it still runs
+         * one lower priority task like a pass that ran on time */
+        EXPECT_EQ(&tasks[TASK_ACCEL], unittest_scheduler_selectedTask);
+    }
+
+    /* One period after such a pass the realtime tasks are due again */
+    schedulerRealtimeMaxGapPeriods = 1;
+    pass(startTime + 4 * gyroPeriod, startTime + 3 * gyroPeriod);
+    EXPECT_TRUE(taskGyroRan);
+    EXPECT_EQ(startTime + 4 * gyroPeriod, tasks[TASK_GYRO].lastExecutedAtUs);
+
+    schedulerRealtimeMaxGapPeriods = 0;
+}

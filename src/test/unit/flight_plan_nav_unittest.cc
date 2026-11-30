@@ -1182,8 +1182,13 @@ TEST_F(FlightPlanNavSafetyTest, EstimatorInvalidAbortsMission)
 {
     engageDistantLeg();
 
+    // Sustained XY invalidity: rides through the abort grace first...
     g_stubValidXY = false;
     flightPlanNavUpdate(g_stubMicros + 10'000);
+    EXPECT_EQ(flightPlanNavGetState(), FP_NAV_TARGETING);
+
+    // ...then outlives FP_ESTIMATOR_ABORT_GRACE_US and aborts.
+    flightPlanNavUpdate(g_stubMicros + 10'000 + 1'000'000);
 
     EXPECT_EQ(flightPlanNavGetState(), FP_NAV_ABORTED);
     EXPECT_EQ(flightPlanNavGetAbortReason(), FP_ABORT_ESTIMATOR);
@@ -1329,6 +1334,7 @@ TEST_F(FlightPlanNavSafetyTest, AbortReasonClearsOnReEngage)
     engageDistantLeg();
     g_stubValidXY = false;
     flightPlanNavUpdate(g_stubMicros + 10'000);
+    flightPlanNavUpdate(g_stubMicros + 10'000 + 1'000'000); // past the grace
     ASSERT_EQ(flightPlanNavGetAbortReason(), FP_ABORT_ESTIMATOR);
 
     g_stubValidXY = true;

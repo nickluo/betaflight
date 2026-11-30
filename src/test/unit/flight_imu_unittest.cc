@@ -72,6 +72,9 @@ extern "C" {
     extern quaternion_t q;
     extern matrix33_t rMat;
     extern bool attitudeIsEstablished;
+    // the attitude task's remembered updates (STATIC_UNIT_TESTED in imu.c)
+    extern unsigned attitudeStepCount, attitudeStepNext;
+    void imuRecordAttitudeStep(timeUs_t timeUs, const quaternion_t *before);
 
     PG_REGISTER(rcControlsConfig_t, rcControlsConfig, PG_RC_CONTROLS_CONFIG, 0);
     PG_REGISTER(barometerConfig_t, barometerConfig, PG_BAROMETER_CONFIG, 0);
@@ -154,6 +157,174 @@ TEST(FlightImuTest, TestCalculateRotationMatrix)
     EXPECT_NEAR(0.0f, rMat.m[NWU_U][X], TOL);
     EXPECT_NEAR(0.866f, rMat.m[NWU_U][Y], TOL);
     EXPECT_NEAR(0.5f, rMat.m[NWU_U][Z], TOL);
+}
+
+// A dated rotation goes into the attitude solution at the attitude time it belongs to. The
+// attitude task turns the solution in its own updates; with two of them remembered - a 90 deg
+// yaw, then a 30 deg roll - an increment dated before, between or after them lands in a
+// different place each time. (Simulator ground-lock correction, 0x21 trailer.)
+TEST(FlightImuTest, TestInsertBodyRotation)
+{
+    #define TOL 1e-6
+    #define TOL_COMPOSED 1e-5
+
+    attitudeStepCount = attitudeStepNext = 0;   // nothing remembered yet
+
+    // Level, nose north
+    q.w = 1.0f;
+    q.x = 0.0f;
+    q.y = 0.0f;
+    q.z = 0.0f;
+    imuComputeRotationMatrix();
+
+    // nothing to apply, or not a number: the attitude is left alone
+    imuInsertBodyRotation(123456, 0.0f, 0.0f, 0.0f);
+    imuInsertBodyRotation(123456, NAN, 0.0f, 0.0f);
+    EXPECT_NEAR(1.0f, q.w, TOL);
+    EXPECT_NEAR(1.0f, rMat.m[NWU_N][X], TOL);
+
+    // 90 deg about body z (up), right-handed: the nose turns from north to west
+    imuInsertBodyRotation(123456, 0.0f, 0.0f, DEGREES_TO_RADIANS(90.0f));
+    EXPECT_NEAR(0.70710678f, q.w, TOL);
+    EXPECT_NEAR(0.0f, q.x, TOL);
+    EXPECT_NEAR(0.0f, q.y, TOL);
+    EXPECT_NEAR(0.70710678f, q.z, TOL);
+    EXPECT_NEAR(0.0f, rMat.m[NWU_N][X], TOL);
+    EXPECT_NEAR(1.0f, rMat.m[NWU_W][X], TOL);
+    EXPECT_NEAR(0.0f, rMat.m[NWU_U][X], TOL);
+    EXPECT_FLOAT_EQ(2700, attitude.values.yaw);   // -90 deg, kept in 0..3600
+
+    // then 90 deg about the body's own y (left): a body increment, applied after the first,
+    // so the nose goes from west to straight down
+    imuInsertBodyRotation(123456, 0.0f, DEGREES_TO_RADIANS(90.0f), 0.0f);
+    EXPECT_NEAR(0.5f, q.w, TOL);
+    EXPECT_NEAR(-0.5f, q.x, TOL);
+    EXPECT_NEAR(0.5f, q.y, TOL);
+    EXPECT_NEAR(0.5f, q.z, TOL);
+    EXPECT_NEAR(1.0f, q.w * q.w + q.x * q.x + q.y * q.y + q.z * q.z, TOL);
+    EXPECT_NEAR(0.0f, rMat.m[NWU_N][X], TOL);
+    EXPECT_NEAR(0.0f, rMat.m[NWU_W][X], TOL);
+    EXPECT_NEAR(-1.0f, rMat.m[NWU_U][X], TOL);
+    EXPECT_FLOAT_EQ(900, attitude.values.pitch);
+
+    // Reference maths for what follows, with plain libm in double.
+    auto fromRotVec = [](float x, float y, float z) {
+        const double norm = sqrt(double(x) * x + double(y) * y + double(z) * z);
+        const double s = sin(norm / 2) / norm;
+        quaternion_t r;
+        r.w = float(cos(norm / 2));
+        r.x = float(x * s);
+        r.y = float(y * s);
+        r.z = float(z * s);
+        return r;
+    };
+    auto times = [](const quaternion_t& a, const quaternion_t& b) {
+        quaternion_t r;
+        r.w = a.w * b.w - a.x * b.x - a.y * b.y - a.z * b.z;
+        r.x = a.w * b.x + a.x * b.w + a.y * b.z - a.z * b.y;
+        r.y = a.w * b.y - a.x * b.z + a.y * b.w + a.z * b.x;
+        r.z = a.w * b.z + a.x * b.y - a.y * b.x + a.z * b.w;
+        return r;
+    };
+    auto expectQuat = [&](const quaternion_t& expected) {
+        EXPECT_NEAR(expected.w, q.w, TOL_COMPOSED);
+        EXPECT_NEAR(expected.x, q.x, TOL_COMPOSED);
+        EXPECT_NEAR(expected.y, q.y, TOL_COMPOSED);
+        EXPECT_NEAR(expected.z, q.z, TOL_COMPOSED);
+    };
+    const float deg = DEGREES_TO_RADIANS(1.0f);
+    const quaternion_t yaw90 = fromRotVec(0.0f, 0.0f, 90.0f * deg);
+    const quaternion_t roll30 = fromRotVec(30.0f * deg, 0.0f, 0.0f);
+    const quaternion_t pitch20 = fromRotVec(0.0f, 20.0f * deg, 0.0f);
+
+    // The attitude task ran twice: level at 5 ms, yawed 90 deg at 10 ms, rolled 30 deg at 20 ms.
+    attitudeStepCount = attitudeStepNext = 0;
+    const quaternion_t level = { { 1.0f, 0.0f, 0.0f, 0.0f } };
+    q = times(level, yaw90);
+    imuRecordAttitudeStep(10000, &level);          // update ending at 10 ms
+    const quaternion_t afterYaw = q;
+    q = times(afterYaw, roll30);
+    imuRecordAttitudeStep(20000, &afterYaw);       // update ending at 20 ms
+    const quaternion_t now = q;
+    EXPECT_EQ(2u, attitudeStepCount);
+
+    // dated after both updates (or in the future): onto the end, like an undated one
+    imuInsertBodyRotation(20000, 0.0f, 20.0f * deg, 0.0f);
+    expectQuat(times(now, pitch20));
+    const quaternion_t onTheEnd = q;
+
+    // dated between them, at the attitude time of the first update: after the yaw, before the roll
+    q = now;
+    imuInsertBodyRotation(10000, 0.0f, 20.0f * deg, 0.0f);
+    expectQuat(times(times(afterYaw, pitch20), roll30));
+    const quaternion_t inBetween = q;
+
+    // dated before both
+    q = now;
+    imuInsertBodyRotation(5000, 0.0f, 20.0f * deg, 0.0f);
+    expectQuat(times(times(times(level, pitch20), yaw90), roll30));
+    const quaternion_t atTheStart = q;
+
+    // Three different attitudes: a rotation about an axis the body has since left is not a
+    // rotation about it now. How far apart they are is the commutator of the increment with
+    // the update it was dated across - computed here the same way as above.
+    auto conjugate = [](const quaternion_t& a) {
+        quaternion_t r = a;
+        r.x = -r.x;
+        r.y = -r.y;
+        r.z = -r.z;
+        return r;
+    };
+    auto angleBetween = [&](const quaternion_t& a, const quaternion_t& b) {
+        const quaternion_t d = times(conjugate(a), b);
+        return 2.0f * acosf(fminf(1.0f, fabsf(d.w)));
+    };
+    const quaternion_t commutator1 = times(conjugate(pitch20), times(conjugate(roll30), times(pitch20, roll30)));
+    const quaternion_t commutator2 = times(conjugate(roll30),
+        times(conjugate(pitch20), times(conjugate(yaw90), times(pitch20, times(yaw90, roll30)))));
+    const float apart1 = 2.0f * acosf(fminf(1.0f, fabsf(commutator1.w)));
+    const float apart2 = 2.0f * acosf(fminf(1.0f, fabsf(commutator2.w)));
+    EXPECT_NEAR(apart1, angleBetween(onTheEnd, inBetween), 1e-4f);
+    EXPECT_NEAR(apart2, angleBetween(inBetween, atTheStart), 1e-4f);
+    EXPECT_GT(apart1, DEGREES_TO_RADIANS(5.0f));
+    EXPECT_GT(apart2, DEGREES_TO_RADIANS(5.0f));
+    EXPECT_NEAR(1.0f, q.w * q.w + q.x * q.x + q.y * q.y + q.z * q.z, TOL);
+
+    // older than what is remembered (8 updates): the remembered part is what it can use
+    attitudeStepCount = attitudeStepNext = 0;
+    q = level;
+    for (unsigned i = 0; i < 12; i++) {
+        const quaternion_t before = q;
+        imuRecordAttitudeStep(1000 * (i + 1), &before);   // no rotation in these updates
+    }
+    EXPECT_EQ(8u, attitudeStepCount);
+    imuInsertBodyRotation(1, 0.0f, 20.0f * deg, 0.0f);
+    expectQuat(pitch20);
+
+    // The controller clock is 32-bit micros(): the remembered updates straddle its wrap.
+    attitudeStepCount = attitudeStepNext = 0;
+    const uint32_t wrap = 0xFFFFFFFFu;
+    q = level;
+    q = times(level, yaw90);
+    imuRecordAttitudeStep(wrap - 10000u, &level);        // ends 10 ms before the wrap
+    const quaternion_t afterWrapYaw = q;
+    q = times(afterWrapYaw, roll30);
+    imuRecordAttitudeStep(5000u, &afterWrapYaw);         // ends 5 ms after it
+    const quaternion_t afterWrapRoll = q;
+    q = times(afterWrapRoll, pitch20);
+    imuRecordAttitudeStep(15000u, &afterWrapRoll);       // ends 15 ms after it
+    const quaternion_t wrapped = q;
+    imuInsertBodyRotation(wrap - 5000u, 0.0f, 20.0f * deg, 0.0f);   // dated between the 1st and 2nd: after the yaw
+    expectQuat(times(times(times(afterWrapYaw, pitch20), roll30), pitch20));
+    q = wrapped;
+    imuInsertBodyRotation(6000u, 0.0f, 20.0f * deg, 0.0f);          // dated between the 2nd and 3rd
+    expectQuat(times(times(afterWrapRoll, pitch20), pitch20));
+
+    // Leave the solution nose down, where the undated part ended: the next test but one
+    // (TestSmallAngle) starts from whatever q is.
+    q = times(times(level, yaw90), fromRotVec(0.0f, 90.0f * deg, 0.0f));
+    imuComputeRotationMatrix();
+    imuUpdateEulerAngles();
 }
 
 TEST(FlightImuTest, TestUpdateEulerAngles)

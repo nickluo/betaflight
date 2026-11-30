@@ -782,6 +782,60 @@ TEST_F(FlightPlanRescueTest, FastDescentBrakingAboveLandingAltitudeDoesNotDisarm
     EXPECT_EQ(g_lastDisarmReason, DISARM_REASON_LANDING);
 }
 
+// --- Estimator-loss abort grace ---
+
+TEST_F(FlightPlanRescueTest, TransientXyInvalidityDoesNotAbort)
+{
+    ASSERT_TRUE(flightPlanNavStageRescuePlan());
+    flightPlanNavEngage();
+    ASSERT_EQ(flightPlanNavGetState(), FP_NAV_TARGETING);
+
+    // A single-sample XY invalidation (mode-bit glitch, fix dip between
+    // consumer ticks): the plan rides through the grace window.
+    g_stubMicros += 100'000;
+    g_stubValidXY = false;
+    flightPlanNavUpdate(g_stubMicros);
+    EXPECT_EQ(flightPlanNavGetState(), FP_NAV_TARGETING);
+
+    g_stubMicros += 500'000; // still inside the 1 s grace
+    flightPlanNavUpdate(g_stubMicros);
+    EXPECT_EQ(flightPlanNavGetState(), FP_NAV_TARGETING);
+
+    // Recovery inside the window resets the grace; a later short dip again
+    // rides through rather than accumulating toward an abort.
+    g_stubValidXY = true;
+    flightPlanNavUpdate(g_stubMicros);
+    EXPECT_EQ(flightPlanNavGetState(), FP_NAV_TARGETING);
+
+    g_stubValidXY = false;
+    g_stubMicros += 400'000;
+    flightPlanNavUpdate(g_stubMicros);
+    EXPECT_EQ(flightPlanNavGetState(), FP_NAV_TARGETING);
+
+    g_stubValidXY = true;
+    g_stubMicros += 100'000;
+    flightPlanNavUpdate(g_stubMicros);
+    EXPECT_EQ(flightPlanNavGetState(), FP_NAV_TARGETING);
+}
+
+TEST_F(FlightPlanRescueTest, SustainedXyInvalidityAbortsAfterGrace)
+{
+    ASSERT_TRUE(flightPlanNavStageRescuePlan());
+    flightPlanNavEngage();
+    ASSERT_EQ(flightPlanNavGetState(), FP_NAV_TARGETING);
+
+    g_stubValidXY = false;
+    g_stubMicros += 100'000;
+    flightPlanNavUpdate(g_stubMicros);
+    EXPECT_EQ(flightPlanNavGetState(), FP_NAV_TARGETING);
+
+    // Outliving FP_ESTIMATOR_ABORT_GRACE_US (1 s) aborts on the estimator.
+    g_stubMicros += 1'000'000;
+    flightPlanNavUpdate(g_stubMicros);
+    EXPECT_EQ(flightPlanNavGetState(), FP_NAV_ABORTED);
+    EXPECT_EQ(flightPlanNavGetAbortReason(), FP_ABORT_ESTIMATOR);
+}
+
 // --- Fallback emergency descent (switch rescue: no fix, or plan aborted) ---
 
 TEST_F(FlightPlanRescueTest, RescueDescentDrivesLandingAndDisarms)

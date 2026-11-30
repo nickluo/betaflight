@@ -223,7 +223,9 @@ TEST_F(PositionEstimatorTest, ArmOdometryPreservesOriginThroughGpsRecoveryAndRea
     EXPECT_GT(before.positionVariance.x, 0);
     EXPECT_GT(before.velocityVariance.y, 0);
     DISABLE_STATE(GPS_FIX);
-    stepEstimator(5);
+    // XY validity coasts on the Kalman prediction for up to
+    // MEASUREMENT_TIMEOUT_XY_US (3 s); only then does the odometry gate close.
+    stepEstimator(310);
     EXPECT_FALSE(positionEstimatorGetArmOdometry(&after, &id));
     ENABLE_STATE(GPS_FIX);
     stepEstimator(20);
@@ -248,6 +250,68 @@ TEST_F(PositionEstimatorTest, ArmOdometryPreservesOriginThroughGpsRecoveryAndRea
     EXPECT_NEAR(after.position.x, 0, 0.01);
     EXPECT_NEAR(after.position.y, 0, 0.01);
     EXPECT_NEAR(after.position.z, 0, 0.01);
+}
+
+// --- XY coast through fusion-source dropouts ---
+
+TEST_F(PositionEstimatorTest, XyValidityCoastsThroughFusionSourceDip)
+{
+    stepEstimator(5);
+    EXPECT_TRUE(positionEstimatorIsValidXY());
+
+    // All fusion sources drop (fix lost, no pos-hold/rescue mode): wantXY goes
+    // false, but the Kalman keeps predicting on the IMU while the last
+    // measurements are still fresh - validity is measurement-age based.
+    DISABLE_STATE(GPS_FIX);
+    stepEstimator(50); // 500 ms dip
+    EXPECT_TRUE(positionEstimatorIsValidXY());
+
+    // Source returns: feeds resume, no hard re-init happened in between.
+    ENABLE_STATE(GPS_FIX);
+    stepEstimator(2);
+    EXPECT_TRUE(positionEstimatorIsValidXY());
+}
+
+TEST_F(PositionEstimatorTest, XyValidityExpiresAfterCoastWindow)
+{
+    stepEstimator(5);
+    EXPECT_TRUE(positionEstimatorIsValidXY());
+
+    DISABLE_STATE(GPS_FIX);
+    stepEstimator(250); // 2.5 s: the legacy 2 s timeout would already be false
+    EXPECT_TRUE(positionEstimatorIsValidXY());
+
+    stepEstimator(60); // past the 3 s coast window: genuinely stale
+    EXPECT_FALSE(positionEstimatorIsValidXY());
+
+    // Recovery re-enables and re-feeds immediately.
+    ENABLE_STATE(GPS_FIX);
+    stepEstimator(2);
+    EXPECT_TRUE(positionEstimatorIsValidXY());
+}
+
+TEST_F(PositionEstimatorTest, XyDipDoesNotRecaptureGpsOrigin)
+{
+    gpsSol.llh.lon = 1000;
+    gpsSol.llh.lat = 2000;
+    stepEstimator(5);
+    gpsLocation_t originBefore;
+    ASSERT_TRUE(positionEstimatorGetGpsOrigin(&originBefore));
+
+    // A sub-window dip must not hard-disable XY fusion: the re-enable path
+    // recaptures the GPS origin at the CURRENT position, which mid-flight
+    // shifts the ENU frame under the navigation consumers. Coasting keeps
+    // the original arm-point origin.
+    DISABLE_STATE(GPS_FIX);
+    stepEstimator(100); // 1 s dip: coasted
+    ENABLE_STATE(GPS_FIX);
+    gpsSol.llh.lon += 500; // craft moved well past the arm point
+    stepEstimator(5);
+
+    gpsLocation_t originAfter;
+    ASSERT_TRUE(positionEstimatorGetGpsOrigin(&originAfter));
+    EXPECT_EQ(originAfter.lon, originBefore.lon);
+    EXPECT_EQ(originAfter.lat, originBefore.lat);
 }
 
 TEST_F(PositionEstimatorTest, RangefinderPreferFallsBackAndRecovers)

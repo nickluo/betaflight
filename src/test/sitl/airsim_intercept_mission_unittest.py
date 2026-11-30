@@ -558,6 +558,36 @@ class InterceptMissionTest(unittest.TestCase):
         observer.record_mission_state(SimpleNamespace(data=False))
         self.assertEqual(observer.mission_active_since, 100)
 
+    def test_launch_hold_waits_for_the_delay_after_the_first_command(self):
+        observer = self.make_observer()
+        self.assertTrue(observer.launch_hold_expired(0, 0.0))      # no hold configured: release at once
+        with patch.object(mission.time, "monotonic", return_value=100):
+            observer.control_received(SimpleNamespace(armed=True, control_mode=mission.ControlCommand.BODY_RATES))
+            observer.control_received(SimpleNamespace(armed=True, control_mode=mission.ControlCommand.BODY_RATES))
+            self.assertFalse(observer.launch_hold_expired(0, 0.2))
+            self.assertFalse(observer.launch_hold_expired(1, 0.2))   # keyed on the first command after each baseline
+        with patch.object(mission.time, "monotonic", return_value=100.15):
+            self.assertFalse(observer.launch_hold_expired(0, 0.2))
+        with patch.object(mission.time, "monotonic", return_value=100.21):
+            self.assertTrue(observer.launch_hold_expired(0, 0.2))
+        self.assertTrue(observer.launch_hold_expired(7, 0.2))        # no command seen after that baseline yet
+
+    def test_truth_snap_option_parses_sorted_and_rejects_malformed_items(self):
+        self.assertEqual(mission.parse_truth_snaps(None), [])       # off by default
+        self.assertEqual(mission.parse_truth_snaps(["2:0:38:0", "0.5:10:-20:5"]),
+                         [(0.5, 10.0, -20.0, 5.0), (2.0, 0.0, 38.0, 0.0)])
+        for bad in ("1:0:38", "1:0:38:0:0", "-1:0:38:0", "a:0:38:0", "1:0:nan:0"):
+            with self.assertRaises(ValueError, msg=bad):
+                mission.parse_truth_snaps([bad])
+
+    def test_twist_freeze_option_parses_sorted_and_rejects_malformed_items(self):
+        self.assertEqual(mission.parse_twist_freezes(None), [])     # off by default
+        self.assertEqual(mission.parse_twist_freezes(["2:150:attitude", "0.5:200"]),
+                         [(0.5, 200.0, False), (2.0, 150.0, True)])
+        for bad in ("1", "1:0", "1:-5", "1:150:foo", "1:150:attitude:x", "-1:150", "a:150", "1:inf"):
+            with self.assertRaises(ValueError, msg=bad):
+                mission.parse_twist_freezes([bad])
+
     def test_both_arm_paths_use_the_same_verification(self):
         test = self.make_mission()
         test.rc = Mock()

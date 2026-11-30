@@ -55,6 +55,7 @@ import threading
 import time
 from pathlib import Path
 import yaml
+import numpy as np
 from msgpackrpc.error import TimeoutError as RpcTimeoutError, TransportError
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -107,6 +108,11 @@ INTERACTIVE_CONTROLS = (
 )
 
 
+# Bridge gimbal MISSION window of the launcher profile (deg, ROS FLU relative pitch): the
+# camera holds at least 90 - this value above the body nose.
+LAUNCHER_PITCH_MISSION_MAX = 70.0
+
+
 def apply_interceptor_profile(params, args):
     """Keep shared YAML tuning; apply only CLI limits and the SITL attitude source."""
     params["estimation"]["gyro_attitude_during_mission"] = False
@@ -118,63 +124,127 @@ def apply_interceptor_profile(params, args):
     # the camera guard aborts; see drone_interceptor doc/leso_dev_plan.md P4).
     if getattr(args, "guidance_backend", None):
         params.setdefault("guidance", {})["backend"] = args.guidance_backend
+        # full-rate LESO diagnostics stream (consumed by the offline recorder)
+        params.setdefault("leso", {})["debug_topic"] = "/fpv/leso/debug"
         if args.guidance_backend == "leso":
+            # AirSim (deployed-detector) profile. The yaml carries the hot/harness
+            # values; these override what differs with the real tracker chain.
+            # Ground truth for these numbers: full-rate recordings (bbox / gimbal /
+            # IMU / truth) replayed through the real estimator, 2026-11-25 — see
+            # drone_interceptor/doc/leso_dev_plan.md "P6".
             params.setdefault("leso", {}).update({
-                "wo": 15.0,
-                "N": 5.0,             # UKF-clean lambda input carries agility now
-                "N_low": 3.2,  # crossing-geometry arrivals: lamdot 0.8-1.5 at 8-12 m makes
-                              # N=4 lateral demand 25-35 m/s^2 exceed the tilt envelope,
-                              # starving the axial channel (Vc stall variance 1.35-6.8 m);
-                "x2_ctrl_tau": 0.35,  # control-side lam_dot smoothing (0.15 still churns on
-                                 # the real detector — stable point; lead lag remains the
-                                 # known miss driver)
-                "x2_deadband": 0.03,
-                "yaw_ff_gain": 0.0,   # P-only heading (ff wagged the nose)
+                # Observer bandwidth. The bbox arrives 87 ms after exposure (p95
+                # 104 ms); a continuous LESO with a delayed correction is only well
+                # damped while wo*delay <~ 0.7-1 -> wo 8 (15 was tuned in the ROS
+                # harness, whose latency is 50 ms, and sat at the stability edge
+                # here). Replay of a recorded flight, lamdot error rms T-2.5..T-0.7 s:
+                # wo 15: 0.117, 10: 0.084, 8: 0.074, 6: 0.066 rad/s.
+                "wo": 8.0,
+                # PN on the OWNSHIP closing speed: a = N*Vc_own*lamdot (no vision
+                # scale). N is scheduled down to N_low at |lamdot| >= N_ldot_hi.
+                "N": 5.0,
+                "N_low": 4.0,
+                # Control-side lamdot smoothing / deadband. The observer's lamdot
+                # is clean now (error ~0.02-0.05 rad/s on the approach), so the old
+                # 0.35 s EMA — a band-aid for the broken observer — only lagged the
+                # terminal (0.5 rad/s error while the true rate ramped).
+                "x2_ctrl_tau": 0.08,
+                # 0.015 deadband froze the small terminal rates (true lamdot is
+                # 0.03-0.08 rad/s on the approach); 0.004 is below the estimate's
+                # own noise (0.02) yet removes the standstill chatter.
+                "x2_deadband": 0.004,
+                # Heading: P-only on the boresight-relative bearing (the lamdot
+                # feedforward wagged the nose under the old noisy estimate).
+                "yaw_ff_gain": 0.0,
                 "yaw_ff_max": 0.5,
-                "a_lat_max": 8.0,
+                # Lateral authority per channel [m/s^2]. 8 saturated for the whole
+                # terminal whenever the LOS rate exceeded ~0.07 rad/s at 22 m/s
+                # closing (recorded flight: PN demand -10..-34, clamped to -8).
+                "a_lat_max": 14.0,
+                # eta (optical expansion) filter noise model: the tracker's bbox
+                # size jitter is multiplicative (+-15-25%).
                 "eta_q": 0.01,
-                "eta_sigma_frac": 0.15,   # multiplicative size-noise model
+                "eta_sigma_frac": 0.15,
                 "eta_r_floor": 0.01,
-                "quarantine_s": 2.5,      # launch pitch-over: accept-but-ignore
-                                          # vision (observed el swings +-0.9 rad
-                                          # in 0.4 s railing x2 within 0.6 s)
-                "b0_auth_full": 0.10,     # far-range authority ramp
-                "b0_auth_floor": 0.15,  # raw-detector regime needed 0.06; the UKF bearing
-                                      # input is clean enough for lead authority
+                # Launch pitch-over: accept frames but hold the observer for the
+                # first 2.5 s.
+                "quarantine_s": 2.5,
+                # Vertical law = elevation PN (closed loop on the LOS elevation rate
+                # with the IMU ownship accel inside the observer). The cascaded
+                # altitude track is a velocity P-law: it lagged the needed climb
+                # (9-14 m/s needed vs 4-9 realised) because AirSim delivers ~0.71x
+                # of the commanded collective thrust and the FC-attitude strapdown
+                # over-read the climb by 1.5 m/s -> 0.73 m low pass (obs_r1).
+                "vertical_pn": True,
+                # Aim 0.20 m BELOW the bbox centre. The detector locks the balloon's
+                # envelope, whose centre sits above the pawn origin the mission
+                # scores, so aiming at the bbox centre passes high. Measured mean
+                # vertical miss at closest approach: aim 0.675 -> 0.39 m low (v2),
+                # 0.27 -> 0.20 low (v3), 0.20 -> 0.14 low (A); lateral and
+                # along-track errors now dominate, so 0.20 is kept as validated.
+                "aim_drop_m": 0.20,
+                # Scale-free APN bias (N/2)*kR*R_hat*(d_hat - 2*eta*lamdot): OFF.
+                # Replay: mean ~0, std 1.4-2.5 m/s^2, saturated 50-60% of the time —
+                # noise-dominated (R_hat = Vc/eta amplifies d_hat noise; the target's
+                # true centripetal accel is 0.78 m/s^2, worth ~1 m/s^2 of ideal bias).
+                "apn_kr": 0.0,
                 "use_estimator_width": False,
-                # Measurement source = the IMM-UKF's filtered r_est bearing (the
-                # VERIFIED frame/pose/measurement chain; the UKF's IMM likelihoods
-                # reject the 24.7 deg detector jitter that rails fixed-gain
-                # corrections — the LESO keeps its lambda_dot/d-hat APN role)
+                # Measurement = the IMM-UKF's filtered bearing. Recording: it equals
+                # the raw pixel+pose LOS of the same image to 0.1-0.2 mrad, i.e. the
+                # UKF does not add noise; the raw LOS itself is 5-9 mrad vs truth at
+                # all ranges with zero content lag.
                 "use_estimator_los": True,
+                # Scale-free terminal axial braking: OFF. In the observer-fix batch
+                # it engaged only 0.7-1.2 s before the pass and then braked the
+                # vehicle to the target's speed -> +-0.7-0.9 m along-track misses
+                # (obs_r2 behind -0.67, obs_r4 +0.94), while the unbraked pass
+                # (obs_r1, 25.7 m/s) had only 0.28/0.31 m lateral error.
+                "sft_enable": False,
             })
-            # Run-to-run variance root cause (13:15-13:20 batch): the monocular
-            # w_est converged 0.81 (good, 1.1 m miss) vs 0.56-0.60 (bad, 6-10 m
-            # miss) — a 3x r_est scale error that fires every range-keyed
-            # endgame gate early and stalls the closure (ax 10 -> 4.8 -> 0).
-            # FREEZE the width at the detector-EQUIVALENT value (bbox 133 px at
-            # 14.6 m -> W_meas ~1.87; the bench-rig freeze_width mechanism,
-            # proven for known-size targets) — deterministic r_est scale.
+            # Strapdown attitude: GYRO-integrated from the rest attitude. The FC's
+            # accel-fused attitude is biased +5..+9 deg nose-up during the dive, so
+            # a_world = R*f - g carried -1..-2 m/s^2 along-track and +0.5..+0.7
+            # vertical: own velocity 16% low and climb over-read at T-1 s
+            # (recording replay: along-track error -2.19 -> -0.34 m/s with the
+            # gyro attitude).
+            params["estimation"]["gyro_attitude_during_mission"] = True
+            # Width prior: FREEZE at the detector-equivalent size. The monocular
+            # w_est converged 0.56..0.81 run to run (3x r_est scale error), which
+            # mistimed every range-keyed gate. 1.3 m = bbox width x range / focal
+            # measured on a recording (1.26-1.48 m over 6-70 m); 1.8 (the earlier
+            # value) made r_est 1.5-2.1x the true range.
             params["estimation"]["freeze_width"] = True
-            params["estimation"]["w_guess"] = 1.8
-            # Terminal punch-through: an orbiting target's endgame LOS rate is
-            # PHYSICALLY >= v_perp/r (~0.31 rad/s at 2.5 m/s / 8 m), so the
-            # stock 0.15 rad/s floor gate NEVER engages and the visual image
-            # cap (600 px*m/s / bbox ~ 3-4 m/s inside 10 m) brakes the
-            # closure to a stall — observed perfect-aim 5.48 m RADIAL miss
-            # (Vc 15.5 -> -0.7, 2026-11-19). Widen the gate so the 12 m/s
-            # floor holds through the crossing endgame.
+            params["estimation"]["w_guess"] = 1.3
+            # Pre-SFT axial chain: an orbiting target's endgame LOS rate is
+            # physically >= v_perp/r, so the stock 0.15 rad/s floor gate never
+            # engaged and the image brake stalled the closure (5.48 m radial miss).
             params["controller"]["terminal_speed_los_rate_threshold"] = 0.6
-            # The lamdot floor gate rides a SPIKY EMA (raw bearing diff carries
-            # the +-24 deg detector jitter) — instant thresholds only flip
-            # between never/always (1.2 barreled mid-course and nearly tumbled,
-            # 12:10 run). Hold the endgame closure through the IMAGE-BRAKE
-            # path instead: visual cap = max(floor, gain/bbox), calibrated for
-            # the tracker's ~2.0 m over-bound width (bbox ~200 px at true 8 m):
-            # floor 8.5 m/s + gain 2000 keeps 9-12 m/s inside 12 m; the
-            # turn-radius cap still bounds maneuverability.
             params["controller"]["visual_speed_gain"] = 2000.0
             params["controller"]["visual_speed_floor"] = 11.0
+            # Respect the gimbal's MISSION window: the pitch-only camera cannot point
+            # below nose + (90 - pitch_mission_max) = 20 deg (apply_bridge_profile). Every
+            # hit touches that bound 0.2-2.4 s before the pass; when the nose rises to
+            # within 20 deg of the balloon earlier - axial braking in the 35 m arrival
+            # envelope, an attitude-estimate bias - the camera is dragged up and the
+            # balloon leaves the image (2026-11-25 batch: 4 of 30 flights at 18-52 m).
+            # Nose-up is limited so the balloon stays at least this fraction of the
+            # vertical half-FOV inside the bottom edge.
+            params["controller"]["gimbal_window_min_deg"] = 90.0 - LAUNCHER_PITCH_MISSION_MAX
+            params["controller"]["gimbal_window_keep_frac"] = 0.5
+            # Heading-rate limit: the camera yaws with the body, so the heading P-law turns a
+            # bearing error into an image sweep the tracker must follow. In two flights of that
+            # batch a 2-5 deg bearing error at activation grew into a 38-46 deg boresight swing
+            # and 57-61 deg of bank (tracker box lagging, lateral command saturated); the 24
+            # hits never commanded more than 8 deg/s of yaw.
+            params["controller"]["max_yaw_rate"] = 0.15
+            # Launch timing is left exactly as designed (first command = full pitch-over
+            # rate, launcher released on it): the acceptance scenario's launch sequence must
+            # not change. The optional hand-over ramp (control.launch_rate_delay_s /
+            # launch_rate_ramp_s) is therefore OFF here - and it did not help: delaying the
+            # pitch-over keeps the thrust normal to the tilted tray for longer, so the vehicle
+            # slides twice as far back (20-46 cm vs 12-17 cm) before lift-off. The launch-phase
+            # attitude failures (body jammed in / snapped by the tray, FC attitude 8-37 deg off)
+            # are a simulator launch-mechanics effect; see doc/leso_dev_plan.md "P7 续 3/5".
     controller = params["controller"]
     controller["v_des"] = args.guidance_speed
     controller["v_pn_ref"] = min(args.guidance_speed, controller["v_pn_ref"])
@@ -216,7 +286,7 @@ def apply_bridge_profile(profile, launcher_mounted):
         gimbal = params["gimbal"]
         gimbal["pitch_aim"] = 10.0            # -80° (上仰 80°, 与旧约定 -10 等价)
         gimbal["pitch_mission_min"] = -20.0   # 关节窗口 [-110°, -20°] (抬头域 [20°, 110°])
-        gimbal["pitch_mission_max"] = 70.0
+        gimbal["pitch_mission_max"] = LAUNCHER_PITCH_MISSION_MAX
         gimbal["mission_on_ground"] = True
         gimbal.update(tracking_gain=2.0, tracking_max_rate=140.0,
                       tracking_max_accel=600.0, tracking_filter_tau=.12,
@@ -246,6 +316,11 @@ SITL_CONFIG_BASE = (
     "set small_angle = 45",
     "set pwr_on_arm_grace = 5",
     "set failsafe_procedure = AUTO-LAND",
+    # ALT HOLD / flight-plan feedforward for the simulated 2 kg / 4 x 22.76 N airframe: 1211
+    # on the altitude-hold scale (1050..2000 us -> collective 0..1) is the hover collective
+    # 0.1695. The firmware default 1275 feeds 1.29 g and leaves the altitude loop trimming
+    # 0.29 g (see the SITL README and AirLibUnitTests/BetaFlightParamsTest.hpp).
+    "set ap_hover_throttle = 1211",
     "set custom_link_motors_stream = ON",
     "set airmode_start_throttle_percent = 15",
     "set mag_declination = 20",
@@ -281,6 +356,51 @@ def interactive_passed(phases, error):
         return False
     rth = phases.get("rth")
     return rth is None or rth.get("outcome") in ("returned", "not-launched-home")
+
+
+def parse_truth_snaps(values):
+    """[(t, roll, pitch, yaw)] in seconds and degrees, sorted, from --truth-snap items."""
+    snaps = []
+    for item in values or ():
+        parts = item.split(":")
+        if len(parts) != 4:
+            raise ValueError(f"--truth-snap expects T:ROLL:PITCH:YAW, got {item!r}")
+        try:
+            t, roll, pitch, yaw = (float(v) for v in parts)
+        except ValueError as exc:
+            raise ValueError(f"--truth-snap expects numbers, got {item!r}") from exc
+        if t < 0 or not all(math.isfinite(v) for v in (t, roll, pitch, yaw)):
+            raise ValueError(f"--truth-snap expects finite values and T >= 0, got {item!r}")
+        snaps.append((t, roll, pitch, yaw))
+    return sorted(snaps)
+
+
+def parse_twist_freezes(values):
+    """[(t, ms, attitude)] in seconds and milliseconds, sorted, from --twist-freeze items."""
+    freezes = []
+    for item in values or ():
+        parts = item.split(":")
+        if len(parts) not in (2, 3) or (len(parts) == 3 and parts[2] != "attitude"):
+            raise ValueError(f"--twist-freeze expects T:MS[:attitude], got {item!r}")
+        try:
+            t, ms = (float(v) for v in parts[:2])
+        except ValueError as exc:
+            raise ValueError(f"--twist-freeze expects numbers, got {item!r}") from exc
+        if t < 0 or ms <= 0 or not all(math.isfinite(v) for v in (t, ms)):
+            raise ValueError(f"--twist-freeze expects finite values, T >= 0 and MS > 0, got {item!r}")
+        freezes.append((t, ms, len(parts) == 3))
+    return sorted(freezes)
+
+
+def dump_attitude_trace(client, workdir, tag=""):
+    """DIAGNOSTIC: the simulator plugin's trace of the attitude-continuity link (test builds)
+    to <workdir>/attitude_trace<tag>.csv. Nothing happens without the console command."""
+    try:
+        client.simRunConsoleCommand(f"airsim.AttitudeDump.{VEHICLE} {workdir}/attitude_trace{tag}.csv")
+        return True
+    except Exception as exc:  # noqa: BLE001
+        log(f"attitude trace{tag} not written: {exc}")
+        return False
 
 
 def log(message):
@@ -344,6 +464,7 @@ class RosInterface(Node):
         self.target_bbox = None
         self.control_sequence = 0
         self.trigger_control_sequence = 0
+        self.control_seen = {}            # control sequence -> monotonic arrival time (launch hold)
         self.trigger_started_at = None
         self.mission_event = None
         self.mission_active_since = 0.0
@@ -382,6 +503,17 @@ class RosInterface(Node):
     def control_received(self, message):
         if message.armed and message.control_mode == ControlCommand.BODY_RATES:
             self.control_sequence += 1
+            self.control_seen[self.control_sequence] = time.monotonic()
+            for seq in [s for s in self.control_seen if s < self.control_sequence - 50]:
+                del self.control_seen[seq]
+
+    def launch_hold_expired(self, control_before_launch, delay):
+        """True once `delay` seconds have passed since the first control command after
+        `control_before_launch` (at once when the delay is 0)."""
+        if delay <= 0:
+            return True
+        first = self.control_seen.get(control_before_launch + 1)
+        return first is None or time.monotonic() - first >= delay
 
     def record_trigger(self, message):
         received = time.monotonic()
@@ -633,6 +765,12 @@ class InterceptMission:
         state = self.gt()
         target = self.gt(TARGET)
         distance = math.dist(state["pos"], target["pos"])
+        if self.stage == "mission":
+            hist = getattr(self, "gt_hist", None)
+            if hist is None:
+                hist = self.gt_hist = []
+            hist.append((time.monotonic(), tuple(state["pos"]), tuple(target["pos"])))
+            del hist[:-80]
         if self.stage == "mission" and (self.min_distance is None or distance < self.min_distance):
             self.min_distance = distance
         vpos = getattr(self, "visual_target_pos", None)
@@ -999,6 +1137,29 @@ class InterceptMission:
         profile = yaml.safe_load(config_path.read_text())
         params = profile["interceptor_node_relative_imm_ukf"]["ros__parameters"]
         apply_interceptor_profile(params, self.args)
+        overrides = {}
+        for item in self.args.param:
+            key, _, raw = item.partition("=")
+            key, raw = key.strip(), raw.strip()
+            if not key or "=" not in item:
+                raise RuntimeError(f"--param expects key=value, got {item!r}")
+            if raw.lower() in ("true", "false"):
+                value = raw.lower() == "true"
+            else:
+                try:
+                    value = int(raw)
+                except ValueError:
+                    try:
+                        value = float(raw)
+                    except ValueError:
+                        value = raw
+            node = params
+            parts = key.split(".")
+            for part in parts[:-1]:
+                node = node.setdefault(part, {})
+            node[parts[-1]] = value
+            overrides[key] = value
+        self.report.setdefault("configuration", {})["param_overrides"] = overrides
         profile_path = self.workdir / "interceptor_parameters.yaml"
         profile_path.write_text(yaml.safe_dump(profile))
         self.report["configuration"] = {
@@ -1019,7 +1180,8 @@ class InterceptMission:
             "gyro_attitude_during_mission": params["estimation"]["gyro_attitude_during_mission"],
             "target_axial_feedforward_limit_m_s": params["controller"]["target_axial_feedforward_limit"],
             "ros_domain_id": ROS_DOMAIN,
-            "hit_distance_m": HIT_DISTANCE}
+            "hit_distance_m": HIT_DISTANCE,
+            "param_overrides": self.report["configuration"].get("param_overrides", {})}
         interceptor = ManagedProcess(
             "interceptor", self.ros_launch_argv(
                 "drone_interceptor", "launch_relative_imm_ukf.py",
@@ -1437,11 +1599,40 @@ class InterceptMission:
         self.airborne_timestamp = self.client.getMultirotorState(vehicle_name=VEHICLE).timestamp
 
     def release_launcher_on_command(self, control_before_launch, start, result):
+        hold = getattr(self.args, "launcher_release_delay", 0.0)
         if self.launcher is not None and not self.launcher.released \
-                and self.ros_iface.control_sequence > control_before_launch:
+                and self.ros_iface.control_sequence > control_before_launch \
+                and self.ros_iface.launch_hold_expired(control_before_launch, hold):
             self.launcher.release()
             result["launcher_release_s"] = time.monotonic() - start
-            log("launcher released on first interceptor body-rate command")
+            log(f"launcher released on first interceptor body-rate command"
+                + (f" (+{hold:.2f} s launch hold)" if hold > 0 else ""))
+
+    def interp_cpa(self):
+        """Interpolated closest approach from the sampled ground truth: cubic fit of the
+        relative position over the samples around the minimum sample. The supervision
+        loop samples at ~15 Hz (60 ms; 1-1.5 m of travel per sample at 20-25 m/s), so
+        the sampled minimum OVERSTATES the true closest approach (by 0.1-0.5 m for a
+        pass at 20-25 m/s; a first-inside hit sample by up to 0.7 m). Returns
+        (distance_m, wall_time) or (None, None)."""
+        hist = getattr(self, "gt_hist", None) or []
+        if len(hist) < 6:
+            return None, None
+        t = np.array([s[0] for s in hist])
+        rel = np.array([[tp - p for tp, p in zip(s[2], s[1])] for s in hist])
+        dist = np.linalg.norm(rel, axis=1)
+        k = int(np.argmin(dist))
+        mask = np.abs(t - t[k]) <= 0.4
+        if mask.sum() < 5:
+            mask = np.zeros(len(t), dtype=bool)
+            mask[max(0, k - 3):k + 4] = True
+        tw, rw = t[mask] - t[k], rel[mask]
+        deg = 3 if mask.sum() >= 6 else 2
+        tt = np.linspace(tw[0], tw[-1], 801)
+        fit = np.stack([np.polyval(np.polyfit(tw, rw[:, i], deg), tt) for i in range(3)], 1)
+        d = np.linalg.norm(fit, axis=1)
+        j = int(np.argmin(d))
+        return float(d[j]), float(t[k] + tt[j])
 
     def run_intercept(self, abort=None, trigger_mission=True):
         """Fly one engagement; `abort` (interactive RTH dial) ends it early.
@@ -1449,6 +1640,9 @@ class InterceptMission:
         self.stage = "mission"
         self.min_distance = None
         self.min_visual_distance = None
+        self.gt_hist = []
+        self.truth_snaps = parse_truth_snaps(getattr(self.args, "truth_snap", None))
+        self.twist_freezes = parse_twist_freezes(getattr(self.args, "twist_freeze", None))
         if trigger_mission:
             # The scripted pilot may wait before pressing AUX4. Once the bridge
             # emits MISSION, both sources must supervise immediately.
@@ -1465,6 +1659,8 @@ class InterceptMission:
         lost_since = None
         bad_view_since = None
         next_log = 0.0
+        attitude_dumped = False
+        attitude_dumped_late = False
         peak_speed = 0.0
         peak_horizontal_speed, peak_climb_speed = 0.0, 0.0
         target_start, target_previous = None, None
@@ -1521,6 +1717,51 @@ class InterceptMission:
             height = self.origin[2] - state["pos"][2]
             distance = state["distance"]
             elapsed = time.monotonic() - start
+            # T is counted from the launch (the first body-rate command, launcher_release_s),
+            # which follows the MISSION trigger by ~0.5 s: the trigger pulse is issued first and
+            # the bridge emits MISSION when the FC acknowledges it.
+            if result.get("launcher_release_s") is not None:
+                # DIAGNOSTIC (--attitude-trace): the simulator plugin's trace of the
+                # attitude-continuity link, around the launch and again 12 s later (test builds
+                # only). Writing it stalls the simulator's physics and IMU for 50-330 ms, i.e.
+                # it is a sensor blackout in flight, so it is not done by default.
+                since = elapsed - result["launcher_release_s"]
+                attitude_trace = getattr(self.args, "attitude_trace", False)
+                if attitude_trace and not attitude_dumped and since >= 5.0:
+                    attitude_dumped = True
+                    dump_attitude_trace(self.client, self.workdir)
+                if attitude_trace and not attitude_dumped_late and since >= 12.0:
+                    attitude_dumped_late = True
+                    dump_attitude_trace(self.client, self.workdir, "_12s")
+            launch = result.get("launcher_release_s")
+            since_launch = None if launch is None else elapsed - launch
+            while self.truth_snaps and since_launch is not None and since_launch >= self.truth_snaps[0][0]:
+                # DIAGNOSTIC fault injection (plugin console command, test builds): the true
+                # attitude turns in one step while the kinematics twist stays as it is.
+                t_snap, roll, pitch, yaw = self.truth_snaps.pop(0)
+                self.client.simRunConsoleCommand(
+                    f"airsim.AttitudeSnap.{VEHICLE} {roll:.4f} {pitch:.4f} {yaw:.4f}")
+                wall = time.time()   # after the command returned: the step is in the physics by now
+                self.report["phases"].setdefault("truth_snaps", []).append(
+                    {"at_s": t_snap, "done_s": since_launch, "since_trigger_s": elapsed, "wall": wall,
+                     "roll_deg": roll, "pitch_deg": pitch, "yaw_deg": yaw, "height_m": height,
+                     "distance_m": distance})
+                log(f"DIAGNOSTIC: turned the true attitude by roll {roll:+.1f} pitch {pitch:+.1f} "
+                    f"yaw {yaw:+.1f} deg at LAUNCH+{since_launch:.2f} s")
+            while self.twist_freezes and since_launch is not None and since_launch >= self.twist_freezes[0][0]:
+                # FAULT INJECTION (plugin console command, test builds): the simulator's IMU
+                # reports a twist that stands still for a while while the body keeps turning -
+                # for the attitude-increment chain. (The launch jams of 2026-11-26/27 looked like
+                # this from the controller but were its own scheduler starving the gyro task.)
+                t_frz, ms, attitude = self.twist_freezes.pop(0)
+                self.client.simRunConsoleCommand(
+                    f"airsim.TwistFreeze.{VEHICLE} {ms:g}" + (" attitude" if attitude else ""))
+                wall = time.time()   # after the command returned: the freeze is on from now
+                self.report["phases"].setdefault("twist_freezes", []).append(
+                    {"at_s": t_frz, "done_s": since_launch, "since_trigger_s": elapsed, "wall": wall,
+                     "ms": ms, "attitude": attitude, "height_m": height, "distance_m": distance})
+                log(f"FAULT INJECTION: IMU twist frozen for {ms:g} ms"
+                    f"{' (attitude too)' if attitude else ''} at LAUNCH+{since_launch:.2f} s")
             collision = self.client.simGetCollisionInfo(vehicle_name=VEHICLE)
             if (collision.has_collided and collision.time_stamp > launch_timestamp
                     and collision.object_name != TARGET
@@ -1580,6 +1821,7 @@ class InterceptMission:
                     f"{self.min_visual_distance if self.min_visual_distance is not None else float('nan'):.2f} m); "
                     f"ending engagement")
                 result["outcome"] = "opening_range"
+                result["closest_distance_interp_m"], result["closest_time_interp_s"] = self.interp_cpa()
                 return result
             # Stagnation watchdog: no closing progress for 20 s while tracking is
             # up means the guidance is circling/blind — end it and go home.
@@ -1597,8 +1839,17 @@ class InterceptMission:
             hit_distance = (self.min_visual_distance if self.min_visual_distance is not None
                             else self.min_distance)
             if hit_distance is not None and hit_distance <= HIT_DISTANCE:
+                # keep sampling past the first inside sample so the interpolated closest
+                # approach is defined (the sampled value is the FIRST sample inside 1 m)
+                if len(self.gt_hist) >= 6:
+                    settle = time.monotonic() + 0.35
+                    while time.monotonic() < settle:
+                        self.sample()
+                        time.sleep(0.03)
+                result["closest_distance_interp_m"], result["closest_time_interp_s"] = self.interp_cpa()
                 log(f"INTERCEPT: closest approach {self.min_distance:.2f} m "
-                    f"(visual {fmt_or(self.min_visual_distance)} m, t+{elapsed:.1f}s, "
+                    f"(interpolated {fmt_or(result['closest_distance_interp_m'])} m, "
+                    f"visual {fmt_or(self.min_visual_distance)} m, t+{elapsed:.1f}s, "
                     f"height {height:.1f} m)")
                 result["outcome"] = "hit"
                 result["closest_distance_m"] = self.min_distance
@@ -1740,7 +1991,20 @@ class InterceptMission:
             state = self.sample()
             if rescue_controller(state["modes"]) is None and 0 in state["modes"]:
                 lost_controller_since = lost_controller_since or time.monotonic()
-                if time.monotonic() - lost_controller_since > 2:
+                navstate = (self.link_diag or {}).get("navstate") or 0
+                descent_latched = bool(navstate & 0x40)
+                # The firmware's bounded recovery re-stages the rescue plan for
+                # up to two aborts (1 s dwell + healthy fix/XY estimate). While
+                # the altitude-only descent latch (navstate 0x40) is flying,
+                # the craft is under supervised control, not blind flight: wait
+                # out the recovery window, then supervise the degraded landing
+                # (which itself hands back if the fix recovers mid-descent).
+                blind_limit = 6.0 if descent_latched else 2.0
+                if time.monotonic() - lost_controller_since > blind_limit:
+                    if descent_latched:
+                        log("RTH controller lost with descent latched; "
+                            "supervising the degraded landing")
+                        return self.supervise_degraded_rth(time.monotonic())
                     raise RuntimeError("GPS Rescue aborted; stopping instead of continuing blind flight")
             else:
                 lost_controller_since = None
@@ -1991,6 +2255,11 @@ class InterceptMission:
     def teardown(self, error=None):
         stage_reached = self.stage
         self.stage = "cleanup"
+        if self.armed_once:
+            # DIAGNOSTIC: whatever ended the flight, keep the simulator plugin's last 30 s of
+            # the attitude-continuity link (a launch that failed before the +5 s dump above).
+            with contextlib.suppress(Exception):
+                dump_attitude_trace(self.client, self.workdir, "_final")
         if self.rc is not None:
             airborne = False
             if self.armed_once and self.origin is not None:
@@ -2220,6 +2489,28 @@ def parse_arguments(argv=None):
                         help="ground launch Y in Copter-local NED (m)")
     parser.add_argument("--launcher", action=argparse.BooleanOptionalAction, default=False,
                         help="use a Camera8-referenced auto-aiming virtual platform")
+    parser.add_argument("--launcher-release-delay", type=float, default=0.0,
+                        help="launch hold: keep the launcher constraint this many seconds after the "
+                             "first interceptor control command before releasing (default 0 = release at "
+                             "once). The bridge ramps the throttle, so an immediate release lets the "
+                             "vehicle slide back down the tilted tray until the thrust builds; "
+                             "0.20-0.25 holds it until the thrust carries its weight.")
+    parser.add_argument("--truth-snap", action="append", default=None, metavar="T:ROLL:PITCH:YAW",
+                        help="DIAGNOSTIC fault injection: at T seconds after the launch (the first "
+                             "body-rate command) turn the vehicle's "
+                             "TRUE attitude by body roll/pitch/yaw degrees in one step, twist unchanged (the "
+                             "signature of a teleport or kinematics lock). Needs the simulator plugin's "
+                             "airsim.AttitudeSnap console command. Repeatable; off by default.")
+    parser.add_argument("--attitude-trace", action="store_true",
+                        help="DIAGNOSTIC: have the simulator plugin write its attitude-continuity trace 5 s and "
+                             "12 s after the launch (test builds only). The write stalls the simulator's physics "
+                             "and IMU for 50-330 ms - a sensor blackout in flight - so it is off by default; the "
+                             "dump when the flight ends is always written.")
+    parser.add_argument("--twist-freeze", action="append", default=None, metavar="T:MS[:attitude]",
+                        help="FAULT INJECTION: at T seconds after the launch the simulator's IMU reports a twist "
+                             "that stands still for MS milliseconds while the body keeps turning; "
+                             "'attitude' also freezes the reported attitude. Needs the "
+                             "simulator plugin's airsim.TwistFreeze console command. Repeatable; off by default.")
     parser.add_argument("--aim-only", action=argparse.BooleanOptionalAction, default=False,
                         help="verify mounted pose, clearance and vision lock without arming or releasing")
     parser.add_argument("--interactive", action=argparse.BooleanOptionalAction, default=False,
@@ -2249,6 +2540,9 @@ def parse_arguments(argv=None):
                         help="override physics.max_tilt_deg/_terminal (deg). 95 = missile-mode dive envelope of the quaternion attitude layer; default keeps the yaml flight profile.")
     parser.add_argument("--terminal-floor", type=float, default=None,
                         help="override controller.terminal_speed_floor (m/s). Lower = slower\nkinetic pass with a proportionally tighter timing window; default keeps the yaml.")
+    parser.add_argument("--param", action="append", default=[], metavar="K=V",
+                        help="interceptor node parameter override (repeatable), applied after "
+                             "the backend profile, e.g. --param leso.wo=8 --param leso.N=5")
     parser.add_argument("--guidance-backend", choices=("imm_ukf", "leso"), default=None,
                         help="drone_interceptor guidance.backend A/B (default: yaml/imm_ukf)")
     parser.add_argument("--target-width", type=float, default=None,

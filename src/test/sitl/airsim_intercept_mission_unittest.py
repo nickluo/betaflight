@@ -311,7 +311,7 @@ class InterceptMissionTest(unittest.TestCase):
         test.origin = (100, 200, -3)
         test.workdir = Path("/tmp/not-created-by-unit-test")
         test.launcher = SimpleNamespace(heading=math.pi / 2)
-        test.gt = Mock(return_value={"pos": (100, 270, -48), "vel": (1.5, 0, 0)})
+        test.gt = Mock(return_value={"pos": (105, 270, -48), "vel": (1.5, 0, 0)})
         test.launch_balloon()
         argv = process_class.call_args.args[1]
         for flag, value in (("--motion", "orbit"), ("--orbit-radius", "5"),
@@ -1403,6 +1403,163 @@ class InterceptMissionTest(unittest.TestCase):
         self.assertGreater(point.latitude, origin.latitude)
         self.assertAlmostEqual(point.longitude, origin.longitude, places=8)
         self.assertAlmostEqual(point.altitude, 172, delta=.01)
+
+    def test_direct_aloft_staging_skips_ground_climb_and_duplicate_park(self):
+        for motion, expected_deploy in (("hover", (60, 36, -45)), ("orbit", (65, 36, -45))):
+            with self.subTest(motion=motion):
+                target = self.make_balloon()
+                target.args.motion = motion
+                target._parked = True
+                target.corridor_clear = Mock(return_value=True)
+                target.plan_route = Mock(side_effect=AssertionError("plan_route should not run when direct aloft clear"))
+                target.vehicle_position = Mock(return_value=expected_deploy)
+                with patch.object(balloon, "park_target") as park, patch.object(balloon.time, "sleep"):
+                    target.reset_to_spawn()
+                park.assert_not_called()
+                self.assertEqual(target.route, [expected_deploy])
+                state = target.client.simSetKinematics.call_args.args[0]
+                self.assertEqual((state.position.x_val, state.position.y_val, state.position.z_val),
+                                 tuple(p - o for p, o in zip(expected_deploy, target.spawn_offset)))
+
+                # Obstructed direct aloft deploy must raise immediately for both hover and orbit
+                target_obs = self.make_balloon()
+                target_obs.args.motion = motion
+                target_obs._parked = True
+                target_obs.corridor_clear = Mock(return_value=False)
+                target_obs.plan_route = Mock(side_effect=AssertionError("obstructed deploy_point must not fall back to plan_route"))
+                with patch.object(balloon, "park_target"), patch.object(balloon.time, "sleep"), \
+                        self.assertRaisesRegex(RuntimeError, "no obstacle-clear"):
+                    target_obs.reset_to_spawn()
+
+    def test_corridor_clear_checks_single_point_cube_and_deduplicates_waypoints(self):
+        target = self.make_balloon()
+        target.client.simTestLineOfSightBetweenPoints.return_value = True
+        self.assertTrue(target.corridor_clear([(60, 36, -45)]))
+        self.assertEqual(target.client.simTestLineOfSightBetweenPoints.call_count, 7)
+        calls = target.client.simTestLineOfSightBetweenPoints.call_args_list
+        # Verify center-piercing 7 rays span +-2.0 m (clearance = max(2.0, scale*1.5)) around (60, 36, -45)
+        self.assertAlmostEqual(calls[4].args[0].altitude, 122 + 45, delta=.05)
+        self.assertAlmostEqual(calls[6].args[0].altitude, 122 + 47, delta=.05)
+        self.assertAlmostEqual(calls[6].args[1].altitude, 122 + 43, delta=.05)
+        target.client.simTestLineOfSightBetweenPoints.side_effect = [True, False]
+        self.assertFalse(target.corridor_clear([(60, 36, -45)]))
+
+        # len(route) >= 2 checks 15 offsets per segment (center + 8 corners + 6 face centers)
+        target_seg = self.make_balloon()
+        target_seg.client.simTestLineOfSightBetweenPoints.return_value = True
+        self.assertTrue(target_seg.corridor_clear([(0, 0, -45), (10, 0, -45)]))
+        self.assertEqual(target_seg.client.simTestLineOfSightBetweenPoints.call_count, 15)
+        target_seg.client.simTestLineOfSightBetweenPoints.reset_mock()
+        target_seg.client.simTestLineOfSightBetweenPoints.side_effect = [True] * 14 + [False]
+        self.assertFalse(target_seg.corridor_clear([(0, 0, -45), (10, 0, -45)]))
+
+        target2 = self.make_balloon()
+        target2.corridor_clear = Mock(return_value=True)
+        route = target2.plan_route((0, 5, -5))
+        self.assertEqual(route, [(0, 5, -5), (0, 5, -45), target2.standoff])
+
+    @patch.object(balloon.time, "monotonic", side_effect=[0, 0, 1, 1, 100])
+    def test_fly_leg_zero_error_does_not_divide_by_zero(self, _clock):
+        target = self.make_balloon()
+        target.client.simGetGroundTruthKinematics.return_value = SimpleNamespace(
+            linear_velocity=airsim.Vector3r(3, 0, 0))
+        target.vehicle_position = Mock(return_value=target.standoff)
+        with self.assertRaisesRegex(RuntimeError, "did not settle at waypoint"):
+            target.fly_leg(target.standoff)
+        self.assertEqual(target.client.moveByVelocityAsync.call_args.args[:3], (0.0, 0.0, 0.0))
+
+    @patch.object(balloon.time, "monotonic", side_effect=[0, 0, 0, 0, 100])
+    def test_fly_leg_nonzero_error_uses_smooth_sqrt_braking_law(self, _clock):
+        target = self.make_balloon()
+        target.args.cruise = 15.0
+        target.client.simGetGroundTruthKinematics.return_value = SimpleNamespace(
+            linear_velocity=airsim.Vector3r(0, 0, 0))
+        target.vehicle_position = Mock(return_value=(50, 36, -45))  # error = 10 m along +X
+        with self.assertRaisesRegex(RuntimeError, "did not settle at waypoint"):
+            target.fly_leg(target.standoff)
+        vx, vy, vz = target.client.moveByVelocityAsync.call_args.args[:3]
+        self.assertAlmostEqual(vx, math.sqrt(4.0 * 10.0), places=6)
+        self.assertAlmostEqual(vy, 0.0)
+        self.assertAlmostEqual(vz, 0.0)
+
+    def test_run_overlaps_balloon_startup_with_sitl_and_ros_and_cleans_up_on_failure(self):
+        test = self.make_mission()
+        test.args = SimpleNamespace(
+            balloon_script=Path("airsim_balloon_target.py"), launcher=None,
+            aim_only=True, interactive=False)
+        order = []
+        test.preflight = Mock(side_effect=lambda: order.append("preflight"))
+        def fake_start_balloon():
+            order.append("start_balloon")
+            test.balloon = Mock()
+        test.start_balloon = Mock(side_effect=fake_start_balloon)
+        test.start_sitl = Mock(side_effect=lambda: order.append("start_sitl"))
+        test.start_ros = Mock(side_effect=lambda: order.append("start_ros"))
+        test.wait_balloon = Mock(side_effect=lambda: order.append("wait_balloon"))
+        test.align_ground_yaw = Mock(side_effect=lambda: order.append("align_ground_yaw"))
+        test.calibrate_gimbal_aim = Mock()
+        test.start_tracking = Mock()
+        test.teardown = Mock()
+        rc = test.run()
+        self.assertEqual(rc, 0)
+        self.assertEqual(order, ["preflight", "start_balloon", "start_sitl", "start_ros", "wait_balloon", "align_ground_yaw"])
+        test.balloon.check_running.assert_called_once()
+
+        # If start_ros fails after start_balloon registered self.balloon, teardown must stop it & park_target
+        test2 = self.make_mission()
+        test2.args = SimpleNamespace(
+            host="127.0.0.1", rpc_port=41451, balloon_script=Path("airsim_balloon_target.py"),
+            balloon_x=70, balloon_y=0, balloon_z=-45, balloon_motion="hover",
+            balloon_orbit_radius=5.0, balloon_orbit_speed=1.5, launcher=None,
+            aim_only=True, interactive=False)
+        test2.origin = (0, 0, 0)
+        test2.workdir = Path("/tmp/not-created-by-unit-test")
+        test2.world_ready = True
+        test2.client = Mock()
+        proc = Mock()
+        test2.preflight = Mock()
+        test2.start_sitl = Mock()
+        test2.start_ros = Mock(side_effect=RuntimeError("ros launch failed"))
+        with patch.object(mission, "ManagedProcess", return_value=proc), \
+                patch.object(mission, "park_target") as park, \
+                patch.object(mission.rclpy, "shutdown"):
+            rc2 = test2.run()
+        self.assertEqual(rc2, 1)
+        proc.stop.assert_called_once()
+        park.assert_called_once_with(test2.client)
+
+    @patch.object(mission, "ManagedProcess")
+    def test_orbit_and_hover_wait_balloon_validate_geometry_and_bounds(self, _proc):
+        test = self.make_mission()
+        test.args = SimpleNamespace(
+            host="127.0.0.1", rpc_port=41451, balloon_script=Path("airsim_balloon_target.py"),
+            balloon_x=70, balloon_y=0, balloon_z=-45, balloon_motion="orbit",
+            balloon_orbit_radius=10.0, balloon_orbit_speed=5.0, balloon_min_alt=40.0)
+        test.origin = (0, 0, 0)
+        test.workdir = Path("/tmp/not-created-by-unit-test")
+        test.launcher = None
+        test.start_balloon()
+        # Far side of R=10 orbit around (70, 0, -45): horizontal = 80.3 m > 80 m, yet valid on-orbit phase
+        test.gt = Mock(return_value={"pos": (80.3, 0, -45), "vel": (0, 5.0, 0)})
+        test.wait_balloon()
+        self.assertAlmostEqual(test.report["phases"]["balloon"]["horizontal_distance_m"], 80.3)
+
+        # Too far outside orbit OR stuck near orbit center (< R - 2.5) must both fail
+        for bad_pos in ((83.0, 0, -45), (72.0, 0, -45)):
+            test.gt = Mock(return_value={"pos": bad_pos, "vel": (0, 5.0, 0)})
+            with self.assertRaisesRegex(RuntimeError, "out of bounds"):
+                test.wait_balloon()
+
+        # Boundary hover (center at 60 m, settled within 1 m hold_orbit tolerance at 59.7 m) & overhead
+        for bx, pos in ((60, (59.7, 0, -45)), (20, (20.2, 0, -45))):
+            test.args.balloon_motion = "hover"
+            test.args.balloon_x = bx
+            test.start_balloon()
+            test.gt = Mock(return_value={"pos": pos, "vel": (0, 0, 0)})
+            test.wait_balloon()
+        test.gt = Mock(return_value={"pos": (25, 0, -45), "vel": (0, 0, 0)})
+        with self.assertRaisesRegex(RuntimeError, "out of bounds"):
+            test.wait_balloon()
 
 
 if __name__ == "__main__":

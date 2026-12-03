@@ -128,6 +128,7 @@ class BalloonTarget:
         self.client = airsim.MultirotorClient(ip=args.host, port=args.rpc_port, timeout_value=5)
         self.client.confirmConnection()
         park_target(self.client)
+        self._parked = True
         time.sleep(.1)
         self.standoff = (args.x, args.y, args.z)
         local = self.client.simGetVehiclePose(vehicle_name=TARGET_NAME).position
@@ -150,19 +151,26 @@ class BalloonTarget:
 
     def reset_to_spawn(self):
         """Place a stationary target at a checked staging point before arming."""
-        park_target(self.client)
+        if not getattr(self, "_parked", False):
+            park_target(self.client)
+            self._parked = True
         if not self.client.simSetObjectScale(
                 TARGET_NAME, airsim.Vector3r(*(self.args.scale,) * 3)):
             raise RuntimeError("balloon scale was not applied")
-        state = airsim.KinematicsState()
-        state.position = airsim.Vector3r()
-        state.orientation = airsim.Quaternionr(0, 0, 0, 1)
-        self.client.simSetKinematics(state, True, vehicle_name=TARGET_NAME)
-        if self.args.spawn_x is not None:
-            world = (self.args.spawn_x, self.args.spawn_y, self.args.spawn_z)
+        spawn_x = getattr(self.args, "spawn_x", None)
+        if spawn_x is not None:
+            world = (spawn_x, self.args.spawn_y, self.args.spawn_z)
+            self.route = self.plan_route(world)
         else:
-            world = (self.spawn_offset[0], self.spawn_offset[1] + 5, self.spawn_offset[2] - 5)
-        self.route = self.plan_route(world)
+            # Stage directly at the target hover/orbit-entry point aloft instead of climbing
+            # from ground level; LauncherLock holds kinematics until fly_to_standoff() arms.
+            deploy_point = (orbit_reference(self.standoff, self.args.orbit_radius,
+                                            self.args.orbit_speed, 0)[0]
+                            if self.args.motion == "orbit" else self.standoff)
+            if self.corridor_clear([deploy_point]):
+                self.route = [deploy_point]
+            else:
+                raise RuntimeError("no obstacle-clear balloon staging/climb/transit corridor; target not armed")
         self.check_motion_clearance()
         state = airsim.KinematicsState()
         state.position = airsim.Vector3r(*(p-o for p, o in zip(self.route[0], self.spawn_offset)))
@@ -175,7 +183,26 @@ class BalloonTarget:
 
     def corridor_clear(self, route):
         clearance = max(2.0, self.args.scale * 1.5)
-        offsets = itertools.product((-clearance, 0, clearance), repeat=3)
+        if len(route) == 1:
+            p = route[0]
+            for dx, dy, dz in (
+                    (clearance, clearance, clearance),
+                    (clearance, -clearance, clearance),
+                    (-clearance, clearance, clearance),
+                    (-clearance, -clearance, clearance),
+                    (clearance, 0, 0),
+                    (0, clearance, 0),
+                    (0, 0, clearance)):
+                start = world_to_geopoint((p[0] - dx, p[1] - dy, p[2] - dz), self.geo_origin)
+                end = world_to_geopoint((p[0] + dx, p[1] + dy, p[2] + dz), self.geo_origin)
+                if not self.client.simTestLineOfSightBetweenPoints(start, end):
+                    return False
+            return True
+        offsets = ((0, 0, 0),
+                   *itertools.product((-clearance, clearance), repeat=3),
+                   (-clearance, 0, 0), (clearance, 0, 0),
+                   (0, -clearance, 0), (0, clearance, 0),
+                   (0, 0, -clearance), (0, 0, clearance))
         for offset in offsets:
             points = [world_to_geopoint(tuple(p+d for p, d in zip(point, offset)),
                                        self.geo_origin) for point in route]
@@ -189,7 +216,11 @@ class BalloonTarget:
             for dx, dy in ((0, 0), (0, -8), (0, 8), (8, 0), (-8, 0)):
                 spawn = (preferred[0] + dx, preferred[1] + dy, preferred[2] - lift)
                 climb = (spawn[0], spawn[1], min(spawn[2] - 3, self.standoff[2]))
-                route = [spawn, climb, (self.standoff[0], self.standoff[1], climb[2]), self.standoff]
+                raw = [spawn, climb, (self.standoff[0], self.standoff[1], climb[2]), self.standoff]
+                route = []
+                for pt in raw:
+                    if not route or pt != route[-1]:
+                        route.append(pt)
                 if self.corridor_clear(route):
                     return route
                 print(f"[balloon] rejected obstructed staging route from {spawn}", flush=True)
@@ -198,7 +229,7 @@ class BalloonTarget:
     def check_motion_clearance(self):
         if self.args.motion == "hover":
             return
-        count = max(32, math.ceil(2 * math.pi * self.args.orbit_radius))
+        count = 32
         period = 2 * math.pi * self.args.orbit_radius / self.args.orbit_speed
         points = [self.standoff] + [
             orbit_reference(self.standoff, self.args.orbit_radius, self.args.orbit_speed,
@@ -234,7 +265,7 @@ class BalloonTarget:
                                    f"goal={goal}, error={error:.2f} m")
             if error < .75 and math.hypot(*velocity) < .25:
                 since = since or time.monotonic()
-                if time.monotonic() - since >= 2:
+                if time.monotonic() - since >= .4:
                     print(f"[balloon] leg settled at {position}, error {error:.2f} m", flush=True)
                     return error
             else:
@@ -244,10 +275,11 @@ class BalloonTarget:
             elif error >= .75 and time.monotonic() - progress_time > 8:
                 raise RuntimeError(f"balloon stalled en route: goal={goal}, position={position}, "
                                    f"error={error:.2f} m")
-            command = tuple(.8 * (g-p) - .4 * v for g, p, v in zip(goal, position, velocity))
-            speed = math.hypot(*command)
-            if speed > self.args.cruise:
-                command = tuple(v * self.args.cruise / speed for v in command)
+            if error <= 1e-6:
+                command = (0.0, 0.0, 0.0)
+            else:
+                speed_cmd = min(self.args.cruise, 0.7 * error, math.sqrt(4.0 * error))
+                command = tuple(speed_cmd * (g - p) / error for g, p in zip(goal, position))
             self.command_velocity(command)
         raise RuntimeError(f"balloon did not settle at waypoint {goal}: error={error:.2f} m, "
                            f"speed={math.hypot(*velocity):.2f} m/s")
@@ -257,8 +289,10 @@ class BalloonTarget:
         if not self.client.armDisarm(True, TARGET_NAME):
             raise RuntimeError("balloon arming was refused")
         self.flight_timestamp = self.client.getMultirotorState(vehicle_name=TARGET_NAME).timestamp
+        self._parked = False
         if not self.client.simRunConsoleCommand(f"airsim.LauncherLock.{TARGET_NAME} 0"):
             raise RuntimeError("balloon staging constraint failed to release")
+        error = 0.0
         for goal in self.route[1:]:
             error = self.fly_leg(goal)
         pos = self.vehicle_position(TARGET_NAME)

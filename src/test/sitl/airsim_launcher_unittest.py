@@ -85,11 +85,19 @@ class LauncherTest(unittest.TestCase):
     def test_stowed_landing_saddle_is_centered_under_launch_home(self):
         launcher, client = self.make_launcher()
         launcher.build(0)
+        # Saddle rests flush on Tray top (pivot_z - 0.06 m) and reaches -0.61 m along tray normal
+        saddle_spawn = next(c for c in client.simSpawnObject.call_args_list if c.args[0] == "BFLauncher_Saddle")
+        saddle_z = saddle_spawn.args[2].position.z_val
+        saddle_h = saddle_spawn.args[3].z_val * launcher.mesh_edge_m
+        self.assertAlmostEqual(saddle_z + saddle_h / 2.0, launcher.pivot[2] - 0.06, places=6)
+        self.assertAlmostEqual(saddle_z - saddle_h / 2.0, launcher.pivot[2] - 0.61, places=6)
         launcher.position = (.4, 8.2, -2)
         launcher.stow()
         name, pose = client.simSetObjectPose.call_args.args[:2]
         self.assertEqual(name, "BFLauncher_Saddle")
         self.assertEqual((pose.position.x_val, pose.position.y_val), launcher.position[:2])
+        self.assertAlmostEqual(pose.position.z_val + saddle_h / 2.0, launcher.pivot[2] - 0.06, places=6)
+        self.assertAlmostEqual(pose.position.z_val - saddle_h / 2.0, launcher.pivot[2] - 0.61, places=6)
         self.assertEqual(pose.orientation.x_val, 0)
         self.assertEqual(pose.orientation.y_val, 0)
         self.assertTrue(launcher.stowed)
@@ -118,6 +126,19 @@ class LauncherTest(unittest.TestCase):
         desired, *_ = launcher_angles(launcher.position, (70, 9.62, -43), 10)
         self.assertLess(abs(launcher.yaw - desired), .05)
         self.assertEqual(launcher.aim_pitch_deg, 10)
+        q_aim = quaternion_rpy(0, launcher.pitch, launcher.yaw)
+        tray_calls = [c.args[1] for c in client.simSetObjectPose.call_args_list if c.args[0] == "BFLauncher_Tray"]
+        saddle_calls = [c.args[1] for c in client.simSetObjectPose.call_args_list if c.args[0] == "BFLauncher_Saddle"]
+        self.assertGreater(len(tray_calls), 0)
+        self.assertEqual(len(tray_calls), len(saddle_calls))
+        expected_saddle = tuple(p + d for p, d in zip(launcher.pivot, rotate(q_aim, (0, 0, -launcher.SADDLE_OFFSET))))
+        np.testing.assert_allclose(
+            (saddle_calls[-1].position.x_val, saddle_calls[-1].position.y_val, saddle_calls[-1].position.z_val),
+            expected_saddle, atol=1e-6)
+        np.testing.assert_allclose(
+            (saddle_calls[-1].orientation.x_val, saddle_calls[-1].orientation.y_val,
+             saddle_calls[-1].orientation.z_val, saddle_calls[-1].orientation.w_val),
+            (q_aim.x_val, q_aim.y_val, q_aim.z_val, q_aim.w_val), atol=1e-6)
         launcher.release()
         client.simSetKinematics.reset_mock()
         with self.assertRaisesRegex(RuntimeError, "after release"):

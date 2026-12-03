@@ -64,6 +64,11 @@ class AirsimLauncher:
     VEHICLE = "Copter"
     TARGET = "TargetDrone"
     MOUNT_OFFSET = .60
+    # Saddle rests flush on the tray top (-0.06 m along tray normal) with its top at -0.61 m,
+    # ~5 mm below M4T's collision hull bottom (~-0.615 m at MOUNT_OFFSET = 0.60) so the unlatched
+    # craft settles onto the friction pad immediately on release without a 15 cm drop.
+    SADDLE_OFFSET = .335
+    SADDLE_HEIGHT = .55
 
     def __init__(self, client, host, port, reference_camera="CineCameraActor_0", forward=8.0,
                  aim_pitch_deg=10.0):
@@ -142,7 +147,7 @@ class AirsimLauncher:
         self._object("BFLauncher_Turntable", (x, y, ground_z - 1.55), (.85, .85, .15))
         self.pivot = (x, y, ground_z - 1.75)
         self._object("BFLauncher_Tray", self.pivot, (1.2, 1.4, .12))
-        self._object("BFLauncher_Saddle", (x, y, self.pivot[2]-.25), (.5, .6, .4))
+        self._object("BFLauncher_Saddle", (x, y, self.pivot[2]-self.SADDLE_OFFSET), (.5, .6, self.SADDLE_HEIGHT))
         self.position = (x, y, self.pivot[2] - self.MOUNT_OFFSET)
         if not self.client.simRunConsoleCommand("airsim.LauncherLock." + self.VEHICLE + " 1"):
             raise RuntimeError("AirSim plugin has no virtual launcher constraint; rebuild it first")
@@ -170,7 +175,7 @@ class AirsimLauncher:
             airsim.Vector3r(self.pivot[0], self.pivot[1], self.pivot[2]+.2),
             quaternion_rpy(0, 0, self.yaw)))
         move_actor(client, "BFLauncher_Tray", airsim.Pose(airsim.Vector3r(*self.pivot), q))
-        saddle = tuple(p+d for p, d in zip(self.pivot, rotate(q, (0, 0, -.25))))
+        saddle = tuple(p+d for p, d in zip(self.pivot, rotate(q, (0, 0, -self.SADDLE_OFFSET))))
         move_actor(client, "BFLauncher_Saddle", airsim.Pose(airsim.Vector3r(*saddle), q))
         local = tuple(v-o for v, o in zip(self.position, self.spawn_offset))
         state = airsim.KinematicsState()
@@ -217,7 +222,7 @@ class AirsimLauncher:
         move_actor(self.client, "BFLauncher_Tray", airsim.Pose(
             airsim.Vector3r(*self.pivot), quaternion_rpy(0, 0, self.heading)))
         move_actor(self.client, "BFLauncher_Saddle", airsim.Pose(
-            airsim.Vector3r(self.position[0], self.position[1], self.pivot[2]-.25),
+            airsim.Vector3r(self.position[0], self.position[1], self.pivot[2]-self.SADDLE_OFFSET),
             quaternion_rpy(0, 0, self.heading)))
         self.stowed = True
 

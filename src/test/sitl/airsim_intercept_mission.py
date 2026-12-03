@@ -249,6 +249,14 @@ def apply_interceptor_profile(params, args):
     controller["v_pn_ref"] = min(args.guidance_speed, controller["v_pn_ref"])
     controller["turn_radius_cap_factor"] = args.turn_cap_factor
     params["control"]["rate_control_attenuation"] = args.rate_control_attenuation
+    # The launch boost, for every backend: the yaml's launch.attitude_hold is for a latched rail,
+    # which the craft leaves in its mounted attitude (the node holds it until the craft flies).
+    # This launcher is a tray without a latch - with the thrust along the tray normal the vehicle
+    # slides back down it until it lifts off - so the acceptance scenario keeps the former boost
+    # (the pitch-back from the first command), whatever the guidance backend.
+    # --launch-attitude-hold flies the held one here; --launcher-release-delay stands in for the
+    # latch.
+    params.setdefault("launch", {})["attitude_hold"] = bool(getattr(args, "launch_attitude_hold", False))
     params["physics"]["v_climb"] = args.climb_speed
     params["physics"]["v_descent"] = args.climb_speed
     # Missile-mode dive envelope: raise the thrust tilt cap past the flight 65/68 deg profile
@@ -1142,8 +1150,26 @@ class InterceptMission:
             key, raw = key.strip(), raw.strip()
             if not key or "=" not in item:
                 raise RuntimeError(f"--param expects key=value, got {item!r}")
+            node = params
+            parts = key.split(".")
+            for part in parts[:-1]:
+                node = node.setdefault(part, {})
+            existing = node.get(parts[-1])
             if raw.lower() in ("true", "false"):
                 value = raw.lower() == "true"
+            elif isinstance(existing, float):
+                try:
+                    value = float(raw)
+                except ValueError:
+                    value = raw
+            elif isinstance(existing, int) and not isinstance(existing, bool):
+                try:
+                    value = int(raw)
+                except ValueError:
+                    try:
+                        value = float(raw)
+                    except ValueError:
+                        value = raw
             else:
                 try:
                     value = int(raw)
@@ -1152,10 +1178,6 @@ class InterceptMission:
                         value = float(raw)
                     except ValueError:
                         value = raw
-            node = params
-            parts = key.split(".")
-            for part in parts[:-1]:
-                node = node.setdefault(part, {})
             node[parts[-1]] = value
             overrides[key] = value
         self.report.setdefault("configuration", {})["param_overrides"] = overrides
@@ -1180,6 +1202,7 @@ class InterceptMission:
             "target_axial_feedforward_limit_m_s": params["controller"]["target_axial_feedforward_limit"],
             "ros_domain_id": ROS_DOMAIN,
             "hit_distance_m": HIT_DISTANCE,
+            "launch_attitude_hold": params["launch"]["attitude_hold"],
             "param_overrides": self.report["configuration"].get("param_overrides", {})}
         interceptor = ManagedProcess(
             "interceptor", self.ros_launch_argv(
@@ -1193,39 +1216,39 @@ class InterceptMission:
         self.wait_for_ros_topic("/fpv/control_command", 30)
         log("interceptor up (/fpv/control_command present)")
 
-    def launch_balloon(self):
-        self.stage = "balloon"
+    def start_balloon(self):
         dx, dy = self.args.balloon_x, self.args.balloon_y
         if self.launcher is not None:
             c, s = math.cos(self.launcher.heading), math.sin(self.launcher.heading)
             dx, dy = c*dx-s*dy, s*dx+c*dy
+        self._balloon_center = (self.origin[0] + dx, self.origin[1] + dy,
+                                self.origin[2] + self.args.balloon_z)
         argv = [sys.executable, str(self.args.balloon_script),
                 "--host", str(self.args.host), "--rpc-port", str(self.args.rpc_port),
-                "--x", str(self.origin[0] + dx),
-                "--y", str(self.origin[1] + dy),
-                "--z", str(self.origin[2] + self.args.balloon_z),
+                "--x", str(self._balloon_center[0]),
+                "--y", str(self._balloon_center[1]),
+                "--z", str(self._balloon_center[2]),
                 "--motion", self.args.balloon_motion,
                 "--orbit-radius", str(self.args.balloon_orbit_radius),
                 "--orbit-speed", str(self.args.balloon_orbit_speed), "--reset"]
-        if self.launcher is not None:
-            argv += ["--spawn-x", str(self.origin[0]-5*math.sin(self.launcher.heading)),
-                     "--spawn-y", str(self.origin[1]+5*math.cos(self.launcher.heading)),
-                     "--spawn-z", str(self.origin[2]-3)]
         self.balloon = ManagedProcess("balloon", argv, new_session=False,
                                       log_path=self.workdir / "balloon.log")
         self.balloon.start()
         self.processes.append(self.balloon)
+
+    def wait_balloon(self):
+        self.stage = "balloon"
         self.balloon.wait_for_log("target ready", 120)
         target = self.gt(TARGET)
         horizontal = math.hypot(target["pos"][0] - self.origin[0],
                                 target["pos"][1] - self.origin[1])
         altitude = self.origin[2] - target["pos"][2]
         log(f"balloon at {target['pos']}: horizontal {horizontal:.1f} m, alt {altitude:.1f} m")
+        center = getattr(self, "_balloon_center", target["pos"])
         self.report["phases"]["balloon"] = {
             "horizontal_distance_m": horizontal, "height_m": altitude,
             "motion": self.args.balloon_motion,
-            "center_world_ned_m": (self.origin[0]+dx, self.origin[1]+dy,
-                                    self.origin[2]+self.args.balloon_z),
+            "center_world_ned_m": center,
             "orbit_radius_m": self.args.balloon_orbit_radius,
             "orbit_speed_m_s": self.args.balloon_orbit_speed,
             "ready_speed_m_s": math.hypot(*target["vel"])}
@@ -1234,9 +1257,21 @@ class InterceptMission:
         # geometry with a ground-level target), or the NEAR-OVERHEAD geometry (<= 30 m
         # horizontal, >= 40 m up) for launch sites ringed by trees — the near-vertical sightline
         # clears any tree line and the mission yaws/aims the same way for any bearing.
-        overhead = horizontal <= 30.0 and altitude >= 40.0
-        if not ((60 <= horizontal <= 80 and altitude > self.args.balloon_min_alt) or overhead):
+        center_horiz = math.hypot(center[0] - self.origin[0], center[1] - self.origin[1])
+        center_alt = self.origin[2] - center[2]
+        overhead = center_horiz <= 30.0 and center_alt >= 40.0
+        if not ((60 <= center_horiz <= 80 and center_alt > self.args.balloon_min_alt) or overhead):
             raise RuntimeError("balloon standoff geometry out of bounds")
+        if self.args.balloon_motion == "orbit":
+            radial_err = math.hypot(target["pos"][0] - center[0], target["pos"][1] - center[1])
+            if abs(radial_err - self.args.balloon_orbit_radius) > 2.5 or abs(target["pos"][2] - center[2]) > 2.5:
+                raise RuntimeError("balloon standoff geometry out of bounds")
+        elif math.dist(target["pos"], center) > 2.5:
+            raise RuntimeError("balloon standoff geometry out of bounds")
+
+    def launch_balloon(self):
+        self.start_balloon()
+        self.wait_balloon()
 
     def fc_yaw(self):
         return struct.unpack("<hhh", self.msp_request(108))[2] / 10.0
@@ -2353,12 +2388,18 @@ class InterceptMission:
         error = None
         try:
             self.preflight()
-            self.start_sitl()
-            self.start_ros()
             if self.args.balloon_script:
-                self.launch_balloon()
+                # Start balloon deployment immediately once world/origin are ready so it runs
+                # in parallel with SITL and ROS startup rather than blocking sequentially afterward.
+                self.start_balloon()
             else:
                 log("external balloon; skipping balloon launch")
+            self.start_sitl()
+            if self.balloon is not None:
+                self.balloon.check_running()
+            self.start_ros()
+            if self.balloon is not None:
+                self.wait_balloon()
             self.align_ground_yaw()
             self.calibrate_gimbal_aim()
             if self.launcher is not None:
@@ -2488,6 +2529,10 @@ def parse_arguments(argv=None):
                         help="ground launch Y in Copter-local NED (m)")
     parser.add_argument("--launcher", action=argparse.BooleanOptionalAction, default=False,
                         help="use a Camera8-referenced auto-aiming virtual platform")
+    parser.add_argument("--launch-attitude-hold", action=argparse.BooleanOptionalAction, default=False,
+                        help="force launch.attitude_hold=true for the ground-launch boost (no pitch-over "
+                             "until the craft flies) instead of the former boost the acceptance scenario "
+                             "keeps; meant with --launcher-release-delay, which stands in for a latch")
     parser.add_argument("--launcher-release-delay", type=float, default=0.0,
                         help="launch hold: keep the launcher constraint this many seconds after the "
                              "first interceptor control command before releasing (default 0 = release at "

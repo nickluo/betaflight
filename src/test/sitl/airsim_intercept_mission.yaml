@@ -20,6 +20,7 @@ balloon_orbit_speed: 5.0
 launch_x: 0.0
 launch_y: 0.0
 launcher: true
+launch_attitude_hold: false
 reference_camera: CineCameraActor_0
 launcher_forward: 8.0
 launcher_overview: false

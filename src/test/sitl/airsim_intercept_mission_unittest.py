@@ -18,6 +18,10 @@ import cosysairsim as airsim
 import airsim_balloon_target as balloon
 import airsim_intercept_mission as mission
 
+# Collision records for the balloon's hold loop (the test balloons start flying at t = 100 s).
+NO_COLLISION = SimpleNamespace(has_collided=False, time_stamp=0)
+INTERCEPTOR_STRIKE = SimpleNamespace(has_collided=True, time_stamp=101, object_name="Copter")
+
 
 class InterceptMissionTest(unittest.TestCase):
     def make_mission(self):
@@ -322,6 +326,19 @@ class InterceptMissionTest(unittest.TestCase):
         process_class.return_value.wait_for_log.assert_called_once_with("target ready", 120)
         self.assertEqual(test.report["phases"]["balloon"]["ready_speed_m_s"], 1.5)
 
+    def test_managed_process_reports_its_exit_code_without_raising(self):
+        process = mission.ManagedProcess("balloon", [])
+        self.assertIsNone(process.exited())
+        process.process = Mock()
+        process.process.poll.return_value = None
+        self.assertIsNone(process.exited())
+        process.process.poll.return_value = 1
+        process.process.returncode = 1
+        self.assertEqual(process.exited(), 1)
+        process.log_path = None
+        with self.assertRaisesRegex(RuntimeError, "balloon exited early"):
+            process.check_running()
+
     def test_stale_ros_graph_cannot_hide_a_crashed_node(self):
         process = mission.ManagedProcess("interceptor", [])
         process.process = Mock()
@@ -384,6 +401,71 @@ class InterceptMissionTest(unittest.TestCase):
             test.teardown()
         self.assertFalse(test.report["passed"])
         self.assertIn("cleanup RC disarm", test.report["error"])
+
+    @patch.object(mission.rclpy, "shutdown")
+    @patch.object(mission.time, "sleep")
+    def test_cleanup_cuts_rc_of_a_flying_craft_when_the_balloon_script_died(self, _sleep, _shutdown):
+        # 2026-12-04: the balloon script raised after a strike; sample() re-raised inside the
+        # suppressed airborne check, cleanup took the grounded branch and disarmed the craft
+        # at 50 m. The liveness check must not decide whether a craft is flying.
+        test = self.make_mission()
+        test.armed_once = True
+        test.origin = (100, -30, -3)
+        test.balloon = Mock()
+        test.balloon.check_running.side_effect = RuntimeError("balloon exited early (code 1)")
+        test.balloon.exited.return_value = 1
+        test.rc = Mock()
+        test.rc.error = None
+        aloft = {"pos": (100, -30, -53), "vel": (0, 0, 0), "rpy": (0, 0, 0)}
+        target = {"pos": (170, -30, -43), "vel": (0, 0, 0), "rpy": (0, 0, 0)}
+        down = {"pos": (100.1, -30.1, -3), "vel": (0, 0, 0), "rpy": (0, 0, 0)}
+        test.gt = Mock(side_effect=[aloft, aloft, target, down, target])
+        test.modes = Mock(side_effect=[([0, 58], 0), ([0, 58], 0), ([], 0)])
+        test.trajectory = None
+        test.t0 = 0
+        test.sample = mission.InterceptMission.sample.__get__(test)      # the real one
+        with patch.object(mission, "log") as logged:
+            test.teardown()
+        self.assertGreaterEqual(test.rc.close.call_count, 1)   # RC cut -> failsafe AUTO-LAND
+        test.rc.set.assert_not_called()                   # no ARM-low cleanup on a flying craft
+        self.assertTrue(any("craft airborne" in str(call) for call in logged.call_args_list))
+        self.assertFalse(test.balloon_required)
+        self.assertIsNone(test.report["error"])
+
+    @patch.object(mission.rclpy, "shutdown")
+    @patch.object(mission.control, "stop_process")
+    @patch.object(mission.time, "sleep")
+    def test_cleanup_still_disarms_a_craft_on_the_ground_when_the_balloon_script_died(
+            self, _sleep, _stop, _shutdown):
+        test = self.make_mission()
+        test.armed_once = True
+        test.origin = (100, -30, -3)
+        test.balloon = Mock()
+        test.balloon.check_running.side_effect = RuntimeError("balloon exited early (code 1)")
+        test.balloon.exited.return_value = 1
+        test.rc = Mock()
+        test.sitl = Mock()
+        test.sitl.poll.return_value = None
+        test.gt = Mock(return_value={"pos": (100, -30, -3), "vel": (0, 0, 0), "rpy": (0, 0, 0)})
+        test.modes = Mock(side_effect=[([0], 0), ([], 0)])
+        test.teardown()
+        test.rc.close.assert_called_once()
+        test.rc.set.assert_called_once_with(
+            arm=1000, throttle=1000, yaw=1500, trigger=1000, switch3=1000)
+        self.assertIsNone(test.report["error"])
+
+    def test_sample_stops_supervising_the_balloon_once_it_is_not_required(self):
+        test = self.make_mission()
+        test.balloon = Mock()
+        test.balloon.check_running.side_effect = RuntimeError("balloon exited early (code 1)")
+        test.gt = Mock(return_value={"pos": (100, -30, -53), "vel": (0, 0, 0), "rpy": (0, 0, 0)})
+        test.modes = Mock(return_value=([0], 0))
+        test.t0 = 0
+        with self.assertRaisesRegex(RuntimeError, "balloon exited early"):
+            test.sample()                                  # the default: the balloon must be alive
+        test.balloon_required = False
+        test.sample()
+        test.balloon.check_running.assert_called_once()
 
     def test_enu_heading_is_converted_to_clockwise_north_heading(self):
         test = self.make_mission()
@@ -1100,6 +1182,31 @@ class InterceptMissionTest(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "disarmed before home landing"):
             test.return_home()
 
+    @patch.object(mission.time, "sleep")
+    def test_return_home_proceeds_when_the_balloon_script_has_exited(self, _sleep):
+        # The balloon script is allowed to die mid-flight (its own error stays the run's
+        # error); the craft still flies home instead of the return failing on sample().
+        test = self.prepare_return(
+            {"pos": (100.1, -30.1, -3), "vel": (0, 0, 0), "modes": []}, 200)
+        test.balloon = Mock()
+        test.balloon.exited.return_value = 1
+        with patch.object(mission, "log") as logged:
+            test.return_home()
+        self.assertEqual(test.report["phases"]["rth"]["outcome"], "returned")
+        self.assertFalse(test.balloon_required)
+        self.assertTrue(any("flying RTH without it" in str(call) for call in logged.call_args_list))
+        test.rc.set.assert_called_once_with(
+            roll=1500, pitch=1500, yaw=1500, trigger=1000, mode6=2000)
+
+    @patch.object(mission.time, "sleep")
+    def test_return_home_keeps_supervising_a_balloon_script_that_is_alive(self, _sleep):
+        test = self.prepare_return(
+            {"pos": (100.1, -30.1, -3), "vel": (0, 0, 0), "modes": []}, 200)
+        test.balloon = Mock()
+        test.balloon.exited.return_value = None
+        test.return_home()
+        self.assertTrue(test.balloon_required)
+
     @patch.object(balloon.airsim, "MultirotorClient")
     def test_balloon_world_standoff_is_converted_to_vehicle_local_coordinates(self, client_class):
         client = client_class.return_value
@@ -1328,18 +1435,83 @@ class InterceptMissionTest(unittest.TestCase):
         self.assertTrue(any("target ready: motion=orbit" in c.args[0] for c in output.call_args_list))
         sleep.assert_not_called()
 
+    def hold_ticks(self, target, positions, collisions, interceptor=(0, 0, 0)):
+        """Drive hold_orbit() for one tick per balloon position (hover motion, clock at 10 Hz).
+        Returns the lines the script printed."""
+        target.args.motion = "hover"
+        target.fly_leg = Mock()
+        target.command_velocity = Mock()
+        target.client.getMultirotorState.side_effect = [SimpleNamespace(
+            timestamp=int((100 + .1 * i) * 1e9),
+            kinematics_estimated=SimpleNamespace(linear_velocity=airsim.Vector3r()))
+            for i in range(len(positions) + 1)]
+        poses = iter([positions[0], *positions])      # first_position, then one per tick
+        target.vehicle_position = lambda name: next(poses) if name == balloon.TARGET_NAME else interceptor
+        target.client.simGetCollisionInfo.side_effect = collisions
+        target.stop.is_set.side_effect = [False] * len(positions) + [True]
+        with patch("builtins.print") as output:
+            target.hold_orbit()
+        return [c.args[0] for c in output.call_args_list]
+
     def test_motion_envelope_deviation_stops_before_another_command(self):
         target = self.make_balloon()
         target.args.motion = "orbit"
         target.fly_leg = Mock()
         target.command_velocity = Mock()
-        target.vehicle_position = Mock(return_value=(68, 36, -45))
+        # The interceptor is far away: nothing has struck the balloon yet.
+        target.vehicle_position = lambda name: (68, 36, -45) if name == balloon.TARGET_NAME else (-30, 0, 0)
         target.client.getMultirotorState.return_value = SimpleNamespace(
             timestamp=100_000_000_000,
             kinematics_estimated=SimpleNamespace(linear_velocity=airsim.Vector3r()))
         with self.assertRaisesRegex(RuntimeError, "left motion envelope"):
             target.hold_orbit()
         target.command_velocity.assert_not_called()
+
+    def test_collision_before_the_strike_still_stops_the_balloon(self):
+        target = self.make_balloon()
+        with self.assertRaisesRegex(RuntimeError, "collision with Tree"):
+            self.hold_ticks(target, [(60, 36, -45)],
+                            [SimpleNamespace(has_collided=True, time_stamp=101, object_name="Tree")])
+        target.command_velocity.assert_not_called()
+
+    def test_struck_balloon_leaves_the_envelope_and_flies_back_on_the_reference(self):
+        target = self.make_balloon()
+        on, hit, far, back = (60, 36, -45), (62.5, 36, -45), (63, 36, -45), (60.5, 36, -45)
+        lines = self.hold_ticks(target, [on, hit, far, back],
+                                [NO_COLLISION, INTERCEPTOR_STRIKE, INTERCEPTOR_STRIKE, INTERCEPTOR_STRIKE])
+        self.assertEqual(target.command_velocity.call_count, 4)       # never stopped commanding
+        self.assertLess(target.command_velocity.call_args_list[1].args[0][0], 0)   # toward the reference
+        self.assertTrue(any("struck by the interceptor" in line for line in lines), lines)
+        self.assertTrue(any("back on the hover reference 0.2 s after the strike "
+                            "(largest offset 3.0 m)" in line for line in lines), lines)
+
+    def test_interceptor_collision_record_alone_lifts_the_envelope(self):
+        target = self.make_balloon()
+        lines = self.hold_ticks(target, [(60, 36, -45), (63, 36, -45)],
+                                [NO_COLLISION, INTERCEPTOR_STRIKE])
+        self.assertEqual(target.command_velocity.call_count, 2)
+        self.assertTrue(any("struck by the interceptor" in line for line in lines), lines)
+
+    def test_interceptor_pass_within_the_strike_radius_lifts_the_envelope(self):
+        target = self.make_balloon()
+        lines = self.hold_ticks(target, [(60, 36, -45), (63, 36, -45)], [NO_COLLISION, NO_COLLISION],
+                                interceptor=(62, 36, -45))
+        self.assertEqual(target.command_velocity.call_count, 2)
+        self.assertTrue(any("struck by the interceptor" in line for line in lines), lines)
+
+    def test_interceptor_far_away_does_not_lift_the_envelope(self):
+        target = self.make_balloon()
+        with self.assertRaisesRegex(RuntimeError, "left motion envelope"):
+            self.hold_ticks(target, [(60, 36, -45), (63, 36, -45)], [NO_COLLISION, NO_COLLISION],
+                            interceptor=(60, 6, -45))          # 30 m off, at both ticks
+        self.assertEqual(target.command_velocity.call_count, 1)   # nothing for the offending tick
+
+    def test_collisions_after_the_strike_no_longer_stop_the_balloon(self):
+        target = self.make_balloon()
+        tree = SimpleNamespace(has_collided=True, time_stamp=102, object_name="Tree")
+        self.hold_ticks(target, [(60, 36, -45), (61, 36, -45), (63, 36, -45)],
+                        [NO_COLLISION, INTERCEPTOR_STRIKE, tree])
+        self.assertEqual(target.command_velocity.call_count, 3)
 
     @patch.object(mission.time, "sleep")
     @patch.object(mission.time, "monotonic", side_effect=itertools.count(1, .25))

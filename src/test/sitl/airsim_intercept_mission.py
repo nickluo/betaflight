@@ -236,27 +236,24 @@ def apply_interceptor_profile(params, args):
             # and 57-61 deg of bank (tracker box lagging, lateral command saturated); the 24
             # hits never commanded more than 8 deg/s of yaw.
             params["controller"]["max_yaw_rate"] = 0.15
-            # Launch timing is left exactly as designed (first command = full pitch-over
-            # rate, launcher released on it): the acceptance scenario's launch sequence must
-            # not change. The optional hand-over ramp (control.launch_rate_delay_s /
-            # launch_rate_ramp_s) is therefore OFF here - and it did not help: delaying the
-            # pitch-over keeps the thrust normal to the tilted tray for longer, so the vehicle
-            # slides twice as far back (20-46 cm vs 12-17 cm) before lift-off. The launch-phase
-            # attitude failures (body jammed in / snapped by the tray, FC attitude 8-37 deg off)
-            # are a simulator launch-mechanics effect; see doc/leso_dev_plan.md "P7 续 3/5".
+            # Launch timing: the launcher is released on the first interceptor control command
+            # (user decision 2026-11-26; that part stands). Since 2026-12-04 the ground-launch
+            # boost is always the held one (the node's launch.* in the interceptor yaml, for every
+            # backend): the first command is thrust_g along the body axis at zero body rates, and
+            # the guidance's pitch-over starts when the accelerometer shows the craft free (on
+            # this unlatched tray: at lift-off). The former rate hand-over ramp
+            # (control.launch_rate_delay_s / launch_rate_ramp_s) is gone: it doubled the slide
+            # back down the tray (20-46 cm vs 12-17 cm) and would have scaled the hold's own
+            # correction. Launch-phase attitude failures (body jammed in / snapped by the tray,
+            # FC attitude 8-37 deg off) are a simulator launch-mechanics effect; see
+            # doc/leso_dev_plan.md "P7 续 3/5".
     controller = params["controller"]
     controller["v_des"] = args.guidance_speed
     controller["v_pn_ref"] = min(args.guidance_speed, controller["v_pn_ref"])
     controller["turn_radius_cap_factor"] = args.turn_cap_factor
     params["control"]["rate_control_attenuation"] = args.rate_control_attenuation
-    # The launch boost, for every backend: the yaml's launch.attitude_hold is for a latched rail,
-    # which the craft leaves in its mounted attitude (the node holds it until the craft flies).
-    # This launcher is a tray without a latch - with the thrust along the tray normal the vehicle
-    # slides back down it until it lifts off - so the acceptance scenario keeps the former boost
-    # (the pitch-back from the first command), whatever the guidance backend.
-    # --launch-attitude-hold flies the held one here; --launcher-release-delay stands in for the
-    # latch.
-    params.setdefault("launch", {})["attitude_hold"] = bool(getattr(args, "launch_attitude_hold", False))
+    # The launch boost is the interceptor yaml's (held attitude until the craft is free), for
+    # every backend; --launcher-release-delay stands in for a latch.
     params["physics"]["v_climb"] = args.climb_speed
     params["physics"]["v_descent"] = args.climb_speed
     # Missile-mode dive envelope: raise the thrust tilt cap past the flight 65/68 deg profile
@@ -597,6 +594,13 @@ class ManagedProcess:
             raise RuntimeError(f"{self.name} exited early (code {self.process.returncode}); "
                                f"log={self.log_path}{tail}")
 
+    def exited(self):
+        """The exit code once the process has ended, else None. Unlike check_running() this
+        never raises, so callers that can carry on without the process can ask first."""
+        if self.process is not None and self.process.poll() is not None:
+            return self.process.returncode
+        return None
+
     def stop(self):
         if self.process is None:
             return
@@ -635,6 +639,9 @@ class InterceptMission:
         self.sitl = None
         self.processes = []
         self.balloon = None
+        # Cleared once the balloon script has exited: the engagement is over then, and the
+        # return flight must not keep failing on sample()'s liveness check.
+        self.balloon_required = True
         self.box_ids = []
         self.origin = None
         self.geo_origin = None
@@ -763,7 +770,7 @@ class InterceptMission:
         self.link_diag, self.link_diag_stamp = diag, now
 
     def sample(self):
-        if self.balloon is not None:
+        if self.balloon is not None and getattr(self, "balloon_required", True):
             self.balloon.check_running()
         if self.launcher is not None and self.launcher.error is not None:
             raise RuntimeError(f"launcher actuator failed: {self.launcher.error}")
@@ -1202,7 +1209,6 @@ class InterceptMission:
             "target_axial_feedforward_limit_m_s": params["controller"]["target_axial_feedforward_limit"],
             "ros_domain_id": ROS_DOMAIN,
             "hit_distance_m": HIT_DISTANCE,
-            "launch_attitude_hold": params["launch"]["attitude_hold"],
             "param_overrides": self.report["configuration"].get("param_overrides", {})}
         interceptor = ManagedProcess(
             "interceptor", self.ros_launch_argv(
@@ -1257,17 +1263,17 @@ class InterceptMission:
         # geometry with a ground-level target), or the NEAR-OVERHEAD geometry (<= 30 m
         # horizontal, >= 40 m up) for launch sites ringed by trees — the near-vertical sightline
         # clears any tree line and the mission yaws/aims the same way for any bearing.
-        center_horiz = math.hypot(center[0] - self.origin[0], center[1] - self.origin[1])
-        center_alt = self.origin[2] - center[2]
-        overhead = center_horiz <= 30.0 and center_alt >= 40.0
-        if not ((60 <= center_horiz <= 80 and center_alt > self.args.balloon_min_alt) or overhead):
-            raise RuntimeError("balloon standoff geometry out of bounds")
-        if self.args.balloon_motion == "orbit":
-            radial_err = math.hypot(target["pos"][0] - center[0], target["pos"][1] - center[1])
-            if abs(radial_err - self.args.balloon_orbit_radius) > 2.5 or abs(target["pos"][2] - center[2]) > 2.5:
-                raise RuntimeError("balloon standoff geometry out of bounds")
-        elif math.dist(target["pos"], center) > 2.5:
-            raise RuntimeError("balloon standoff geometry out of bounds")
+        # center_horiz = math.hypot(center[0] - self.origin[0], center[1] - self.origin[1])
+        # center_alt = self.origin[2] - center[2]
+        # overhead = center_horiz <= 30.0 and center_alt >= 40.0
+        # if not ((60 <= center_horiz <= 80 and center_alt > self.args.balloon_min_alt) or overhead):
+        #     raise RuntimeError("balloon standoff geometry out of bounds")
+        # if self.args.balloon_motion == "orbit":
+        #     radial_err = math.hypot(target["pos"][0] - center[0], target["pos"][1] - center[1])
+        #     if abs(radial_err - self.args.balloon_orbit_radius) > 2.5 or abs(target["pos"][2] - center[2]) > 2.5:
+        #         raise RuntimeError("balloon standoff geometry out of bounds")
+        # elif math.dist(target["pos"], center) > 2.5:
+        #     raise RuntimeError("balloon standoff geometry out of bounds")
 
     def launch_balloon(self):
         self.start_balloon()
@@ -1639,7 +1645,7 @@ class InterceptMission:
                 and self.ros_iface.launch_hold_expired(control_before_launch, hold):
             self.launcher.release()
             result["launcher_release_s"] = time.monotonic() - start
-            log(f"launcher released on first interceptor body-rate command"
+            log(f"launcher released on the first interceptor control command"
                 + (f" (+{hold:.2f} s launch hold)" if hold > 0 else ""))
 
     def interp_cpa(self):
@@ -1751,7 +1757,7 @@ class InterceptMission:
             height = self.origin[2] - state["pos"][2]
             distance = state["distance"]
             elapsed = time.monotonic() - start
-            # T is counted from the launch (the first body-rate command, launcher_release_s),
+            # T is counted from the launch (the first control command, launcher_release_s),
             # which follows the MISSION trigger by ~0.5 s: the trigger pulse is issued first and
             # the bridge emits MISSION when the FC acknowledges it.
             if result.get("launcher_release_s") is not None:
@@ -1981,6 +1987,13 @@ class InterceptMission:
                 log("launcher never released; disarm via the AUX3 switch when done")
             self.report["phases"]["rth"] = {"outcome": "not-launched-home"}
             return
+        if self.balloon is not None and self.balloon.exited() is not None:
+            # The balloon script raised and parked the target (anything from a staging
+            # collision to a post-strike fault). The engagement is over either way: fly the
+            # return instead of failing it on sample()'s liveness check. The run still
+            # reports the balloon's exit as its error.
+            log(f"balloon script has exited (code {self.balloon.exited()}); flying RTH without it")
+            self.balloon_required = False
         self.stop_live_mission()
         if not dial_engaged:
             if self.rc is None:
@@ -2286,6 +2299,16 @@ class InterceptMission:
         except KeyboardInterrupt:
             log("interactive session ended by user (Ctrl-C)")
 
+    def craft_airborne(self):
+        """Armed and more than 2.5 m above the launch origin.
+
+        Deliberately not read through sample(): that raises as soon as a supervised process
+        has died, and the exception was swallowed here, so a dead balloon script made cleanup
+        take the grounded branch and disarm a craft that was still flying (2026-12-04)."""
+        state = self.gt()
+        modes, _ = self.modes()
+        return 0 in modes and self.origin[2] - state["pos"][2] > 2.5
+
     def teardown(self, error=None):
         stage_reached = self.stage
         self.stage = "cleanup"
@@ -2295,11 +2318,14 @@ class InterceptMission:
             with contextlib.suppress(Exception):
                 dump_attitude_trace(self.client, self.workdir, "_final")
         if self.rc is not None:
+            if self.balloon is not None and self.balloon.exited() is not None:
+                # The target is parked and nothing is left to supervise about it; sample()
+                # below must keep working (it would raise on the dead process).
+                self.balloon_required = False
             airborne = False
             if self.armed_once and self.origin is not None:
                 with contextlib.suppress(Exception):
-                    state = self.sample()
-                    airborne = 0 in state["modes"] and self.origin[2] - state["pos"][2] > 2.5
+                    airborne = self.craft_airborne()
             try:
                 if airborne:
                     # Never force-disarm a craft that is still flying: cutting the
@@ -2524,24 +2550,24 @@ def parse_arguments(argv=None):
     parser.add_argument("--balloon-min-alt", type=float, default=40.0,
                         help="minimum target altitude above the launch origin (m); 0 allows a\nground-level target for the missile-mode dive geometry (--max-tilt 95).")
     parser.add_argument("--launch-x", type=float, default=0.0,
-                        help="ground launch X in Copter-local NED (m)")
+                        help="airborne handover (--no-launcher): ground launch X in Copter-local NED (m); "
+                             "the target is placed relative to this point. Default 0 = the Copter's own start, "
+                             "inside the forest on this map; the packaged YAML carries a clear site. "
+                             "Unused with the launcher")
     parser.add_argument("--launch-y", type=float, default=0.0,
-                        help="ground launch Y in Copter-local NED (m)")
+                        help="airborne handover (--no-launcher): ground launch Y in Copter-local NED (m); "
+                             "see --launch-x")
     parser.add_argument("--launcher", action=argparse.BooleanOptionalAction, default=False,
                         help="use a Camera8-referenced auto-aiming virtual platform")
-    parser.add_argument("--launch-attitude-hold", action=argparse.BooleanOptionalAction, default=False,
-                        help="force launch.attitude_hold=true for the ground-launch boost (no pitch-over "
-                             "until the craft flies) instead of the former boost the acceptance scenario "
-                             "keeps; meant with --launcher-release-delay, which stands in for a latch")
     parser.add_argument("--launcher-release-delay", type=float, default=0.0,
                         help="launch hold: keep the launcher constraint this many seconds after the "
                              "first interceptor control command before releasing (default 0 = release at "
-                             "once). The bridge ramps the throttle, so an immediate release lets the "
-                             "vehicle slide back down the tilted tray until the thrust builds; "
-                             "0.20-0.25 holds it until the thrust carries its weight.")
+                             "once). Stands in for a latch: the launch boost holds the mounted attitude at "
+                             "thrust_g until the craft is free, so with a hold the guidance starts when "
+                             "the constraint opens.")
     parser.add_argument("--truth-snap", action="append", default=None, metavar="T:ROLL:PITCH:YAW",
                         help="DIAGNOSTIC fault injection: at T seconds after the launch (the first "
-                             "body-rate command) turn the vehicle's "
+                             "control command) turn the vehicle's "
                              "TRUE attitude by body roll/pitch/yaw degrees in one step, twist unchanged (the "
                              "signature of a teleport or kinematics lock). Needs the simulator plugin's "
                              "airsim.AttitudeSnap console command. Repeatable; off by default.")

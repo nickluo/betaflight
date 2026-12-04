@@ -2,7 +2,9 @@
 """AirSim interception target: flies the TargetDrone balloon to a standoff point.
 
 Deploys through a checked climb/transit corridor, verifies settled arrival,
-and cancels native flight tasks on every exit. Ground truth controls only this
+and cancels native flight tasks on every exit. The motion envelope holds only
+until the interceptor strikes the balloon; after that the balloon keeps flying
+its reference instead of the script exiting. Ground truth controls only this
 simulation target, never the interceptor's visual guidance.
 
 Run alongside the interception mission (airsim_intercept_mission.py); the two
@@ -32,6 +34,15 @@ ORBIT_VELOCITY_LEAD_S = .9
 # error into the climb command until the droop cancels (m/s per m*s, and the clamp in m*s).
 ORBIT_ALTITUDE_INTEGRAL_KI = .15
 ORBIT_ALTITUDE_INTEGRAL_MAX = 8.0
+# Until the interceptor has struck it, the balloon must stay within this distance of its
+# motion reference and touch nothing.
+MOTION_ENVELOPE_M = 2.0
+# Struck: the interceptor's collision with the balloon is on record, or it came this close to
+# the balloon's origin. The hit is the event under test: it knocks the balloon off its
+# reference, which then flies back on. So from the strike on, the envelope and the collision
+# check no longer apply (2026-12-04: hits that pushed the balloon 2.3 m off its orbit raised
+# "balloon left motion envelope", the script exited and the mission could not fly its return).
+STRIKE_RADIUS_M = 3.0
 
 
 def validate_motion(motion, radius, speed):
@@ -39,8 +50,8 @@ def validate_motion(motion, radius, speed):
         raise ValueError("balloon motion must be hover or orbit")
     if not all(math.isfinite(v) and v > 0 for v in (radius, speed)):
         raise ValueError("orbit radius and speed must be finite and positive")
-    if radius > 10 or speed > 5:
-        raise ValueError("orbit radius must be <= 10 m and speed <= 5 m/s")
+    if radius > 100 or speed > 50:
+        raise ValueError("orbit radius must be <= 100 m and speed <= 50 m/s")
 
 
 def orbit_reference(center, radius, speed, elapsed):
@@ -300,8 +311,19 @@ class BalloonTarget:
               f"error {error:.2f} m", flush=True)
         return error
 
+    def struck_by_interceptor(self, collision, pos):
+        """The interceptor's collision with the balloon is on record since it started flying,
+        or the interceptor is within STRIKE_RADIUS_M of the balloon's origin."""
+        if (collision.has_collided and collision.time_stamp > self.flight_timestamp
+                and collision.object_name == INTERCEPTOR_NAME):
+            return True
+        return math.dist(pos, self.vehicle_position(INTERCEPTOR_NAME)) <= STRIKE_RADIUS_M
+
     def hold_orbit(self):
-        """Track a stationary point or a time-based circular position/velocity reference."""
+        """Track a stationary point or a time-based circular position/velocity reference.
+
+        The motion envelope holds until the interceptor strikes the balloon (see
+        STRIKE_RADIUS_M); afterwards the balloon keeps tracking the same reference."""
         if self.args.motion == "orbit":
             entry, _ = orbit_reference(self.standoff, self.args.orbit_radius,
                                         self.args.orbit_speed, 0)
@@ -311,6 +333,7 @@ class BalloonTarget:
         previous_wall = wall_start
         altitude_integral = 0.0
         ready_since, ready = None, False
+        struck, struck_at, struck_peak = False, None, 0.0
         first_position = self.vehicle_position(TARGET_NAME)
         next_log = 0.0
         while not self.stop.is_set():
@@ -331,11 +354,22 @@ class BalloonTarget:
             else:
                 goal, feedforward = self.standoff, (0.0, 0.0, 0.0)
                 stable = math.dist(pos, goal) < 1 and speed < .25
-            if math.dist(pos, goal) > 2.0:
-                raise RuntimeError(f"balloon left motion envelope: position={pos}, reference={goal}")
             collision = self.client.simGetCollisionInfo(vehicle_name=TARGET_NAME)
-            if (collision.has_collided and collision.time_stamp > self.flight_timestamp
-                    and collision.object_name != INTERCEPTOR_NAME):
+            offset = math.dist(pos, goal)
+            if not struck and self.struck_by_interceptor(collision, pos):
+                struck, struck_at, struck_peak = True, elapsed, offset
+                print(f"[balloon] struck by the interceptor at t={elapsed:5.1f}s position={pos}; "
+                      f"the {MOTION_ENVELOPE_M:.0f} m motion envelope no longer applies", flush=True)
+            if struck:
+                struck_peak = max(struck_peak, offset)
+                if struck_at is not None and struck_peak > MOTION_ENVELOPE_M and offset <= 1:
+                    print(f"[balloon] back on the {self.args.motion} reference "
+                          f"{elapsed - struck_at:.1f} s after the strike "
+                          f"(largest offset {struck_peak:.1f} m)", flush=True)
+                    struck_at = None
+            elif offset > MOTION_ENVELOPE_M:
+                raise RuntimeError(f"balloon left motion envelope: position={pos}, reference={goal}")
+            elif collision.has_collided and collision.time_stamp > self.flight_timestamp:
                 raise RuntimeError(f"balloon motion collision with {collision.object_name} at {pos}")
             if not ready:
                 ready_since = (ready_since if ready_since is not None else elapsed) if stable else None

@@ -10,17 +10,23 @@ workdir: null
 
 # Set balloon_script to null or "" when using an external target.
 balloon_script: src/test/sitl/airsim_balloon_target.py
-balloon_x: 70.0
+balloon_x: 80.0
 balloon_y: 0.0
-balloon_z: -45.0
+balloon_z: -50.0
 balloon_motion: orbit
-balloon_orbit_radius: 10.0
+balloon_orbit_radius: 20.0
 balloon_orbit_speed: 5.0
 
-launch_x: 0.0
-launch_y: 0.0
+# Airborne handover (--no-launcher): ground takeoff point in Copter-local NED (= world NED on
+# this map). In the sparse woodland 141 m north of the launch site, 6 m west of its axis, on the
+# line of a derelict fence 10 m east of the road: the craft perches on the fallen branches about
+# 0.7 m above the sand. Open sand to the north, so the balloon sector (about 27-40 deg up for a
+# 20 m orbit) is clear sky. The Copter's own start (0, 0) is inside the forest, where trees block
+# the view of the balloon. Unused with the launcher.
+launch_x: -257.0
+launch_y: -4.0
 launcher: true
-launch_attitude_hold: false
+launcher_release_delay: 0.0   # launch hold, stands in for a latch (default 0 = release at once)
 reference_camera: CineCameraActor_0
 launcher_forward: 8.0
 launcher_overview: false

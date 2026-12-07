@@ -23,6 +23,22 @@ NO_COLLISION = SimpleNamespace(has_collided=False, time_stamp=0)
 INTERCEPTOR_STRIKE = SimpleNamespace(has_collided=True, time_stamp=101, object_name="Copter")
 
 
+class FakeBalloon:
+    """ManagedProcess stand-in for the balloon script: exits after `exit_after` liveness queries
+    (never when None); exited() answers without raising, check_running() raises once it is dead."""
+
+    def __init__(self, exit_after=None):
+        self.exit_after, self.queries, self.log_path = exit_after, 0, None
+
+    def exited(self):
+        self.queries += 1
+        return 1 if self.exit_after is not None and self.queries > self.exit_after else None
+
+    def check_running(self):
+        if self.exited() is not None:
+            raise RuntimeError("balloon exited early (code 1)")
+
+
 class InterceptMissionTest(unittest.TestCase):
     def make_mission(self):
         # argparse 默认值里的可选覆盖项: 空命名空间无法到达 envelope_exceeded 等路径。
@@ -423,13 +439,37 @@ class InterceptMissionTest(unittest.TestCase):
         test.modes = Mock(side_effect=[([0, 58], 0), ([0, 58], 0), ([], 0)])
         test.trajectory = None
         test.t0 = 0
-        test.sample = mission.InterceptMission.sample.__get__(test)      # the real one
+        test.sample = Mock(side_effect=mission.InterceptMission.sample.__get__(test))   # the real one
+        order = Mock()
+        order.attach_mock(test.rc, "rc")
+        order.attach_mock(test.sample, "sample")
         with patch.object(mission, "log") as logged:
             test.teardown()
-        self.assertGreaterEqual(test.rc.close.call_count, 1)   # RC cut -> failsafe AUTO-LAND
+        calls = [c[0] for c in order.mock_calls]
+        self.assertLess(calls.index("rc.close"), calls.index("sample"))   # RC cut first ...
+        self.assertEqual(calls, ["rc.close", "sample", "sample", "rc.close"])   # ... then the landing wait
         test.rc.set.assert_not_called()                   # no ARM-low cleanup on a flying craft
         self.assertTrue(any("craft airborne" in str(call) for call in logged.call_args_list))
         self.assertFalse(test.balloon_required)
+        self.assertIsNone(test.report["error"])
+
+    @patch.object(mission.rclpy, "shutdown")
+    @patch.object(mission.control, "stop_process")
+    @patch.object(mission.time, "sleep")
+    def test_cleanup_treats_a_disarmed_craft_as_not_flying(self, _sleep, _stop, _shutdown):
+        test = self.make_mission()
+        test.armed_once = True
+        test.origin = (100, -30, -3)
+        test.rc = Mock()
+        test.sitl = Mock()
+        test.sitl.poll.return_value = None
+        test.gt = Mock(return_value={"pos": (100, -30, -53), "vel": (0, 0, 0), "rpy": (0, 0, 0)})
+        test.modes = Mock(return_value=([], 0))           # disarmed: the motors are not spinning
+        with patch.object(mission, "log") as logged:
+            test.teardown()
+        self.assertFalse(any("craft airborne" in str(call) for call in logged.call_args_list))
+        test.rc.set.assert_called_once_with(
+            arm=1000, throttle=1000, yaw=1500, trigger=1000, switch3=1000)
         self.assertIsNone(test.report["error"])
 
     @patch.object(mission.rclpy, "shutdown")
@@ -532,6 +572,7 @@ class InterceptMissionTest(unittest.TestCase):
         test.client = Mock()
         test.gt = Mock(return_value={"pos": (0, 0, -4)})
         test.wait = Mock()
+        test.hold_hover_for_handover = Mock()
         test.hover_handover()
         self.assertEqual(test.rc.set_mode.call_args_list,
                          [call("ANGLE"), call("POSHOLD+ALTHOLD")])
@@ -541,6 +582,330 @@ class InterceptMissionTest(unittest.TestCase):
         hover = {"pos": (0, 0, -4), "vel": (0, 0, 0), "modes": [0, 3, 11]}
         self.assertTrue(predicate(hover))
         self.assertFalse(predicate({**hover, "modes": [0, 3, 11, 58]}))
+        self.assertEqual(test.wait.call_count, 2)               # then the handover hold takes over
+        test.hold_hover_for_handover.assert_called_once_with()
+
+    def handover_mission(self, **args):
+        """A mission over an orbiting balloon (centre 100 m north of the origin), its waits mocked."""
+        test = self.make_mission()
+        test.args = SimpleNamespace(max_tilt=None, terminal_floor=None, target_width=None,
+                                    balloon_motion="orbit", balloon_orbit_radius=20.0,
+                                    balloon_orbit_speed=5.0, **args)
+        test.origin = (0, 0, 0)
+        test.rc, test.ros_iface, test.client = Mock(), Mock(), Mock()
+        test.hover_pwm = 1275
+        test.gt = Mock(return_value={"pos": (0, 0, -3)})
+        test._balloon_center = (100.0, 0.0, -50.0)
+        test.wait = Mock()
+        return test
+
+    def test_orbit_phase_is_the_reference_angle_and_the_error_wraps(self):
+        center = (100.0, 0.0, -50.0)
+        self.assertAlmostEqual(mission.orbit_phase_deg((120.0, 0.0, -50.0), center), 0.0)       # entry point
+        self.assertAlmostEqual(mission.orbit_phase_deg((100.0, 20.0, -50.0), center), 90.0)     # moving east
+        self.assertAlmostEqual(mission.orbit_phase_deg((80.0, 0.0, -50.0), center), 180.0)      # nearest
+        self.assertAlmostEqual(mission.orbit_phase_deg((100.0, -20.0, -50.0), center), -90.0)
+        self.assertAlmostEqual(mission.phase_error_deg(-170.0, 170.0), 20.0)
+        self.assertAlmostEqual(mission.phase_error_deg(170.0, -170.0), -20.0)
+        self.assertAlmostEqual(mission.phase_error_deg(359.0, 0.0), -1.0)
+        test = self.handover_mission()
+        self.assertAlmostEqual(test.handover_phase({"target_pos": (100.0, -20.0, -50.0)}), -90.0)
+        test.gt = Mock(return_value={"pos": (100.0, -20.0, -50.0)})
+        self.assertAlmostEqual(test.handover_phase(), -90.0)      # asked without a state: the truth
+        self.assertEqual(test.gt.call_args, call(mission.TARGET))
+        test.args.balloon_motion = "hover"
+        self.assertIsNone(test.handover_phase())
+
+    def hovered(self, errors, phases, yaw=80.0, yaw_step=0.0, bearings=0.0, **args):
+        """A mission in its hover whose bearing error and orbit phase come from `errors` / `phases`
+        (first value: at the hover; then one per poll; phases' last: at the handover), the
+        balloon's bearing from `bearings` (a constant, or one value per poll), on a clock that only
+        advances in sleep(). Returns (mission, clock)."""
+        test = self.handover_mission(**{"face_target": True, **args})     # facing unless a test says otherwise
+        clock = SimpleNamespace(t=1000.0)
+        clock.monotonic = lambda: clock.t
+        clock.sleep = lambda s: setattr(clock, "t", clock.t + s)
+        test.bearing_error_deg = Mock(side_effect=list(errors))
+        test.handover_phase = Mock(side_effect=list(phases))
+        test.balloon_bearing_deg = (Mock(side_effect=list(bearings)) if isinstance(bearings, (list, tuple))
+                                    else Mock(return_value=float(bearings)))
+        readings = iter(yaw + yaw_step * k for k in range(2000))
+        test.gt = Mock(side_effect=lambda name=mission.VEHICLE: {"pos": (0, 0, -3), "rpy": (0, 0, next(readings))})
+        test.sample = Mock(return_value={})
+        return test, clock
+
+    def handover(self, test, clock, logs=None):
+        with patch.object(mission.time, "monotonic", clock.monotonic), \
+                patch.object(mission.time, "sleep", clock.sleep), \
+                contextlib.ExitStack() as stack:
+            if logs is not None:
+                logs.append(stack.enter_context(patch.object(mission, "log")))
+            test.hold_hover_for_handover()
+
+    def sticks(self, test):
+        return [c.kwargs["yaw"] for c in test.rc.set.call_args_list]
+
+    def handover_info(self, test):
+        return test.report["phases"]["hover_handover"]
+
+    def test_handover_faces_the_balloon_then_waits_for_the_asked_orbit_phase(self):
+        errors = [19.0, 19.0, 5.0, 1.5, 1.0, 0.9]                     # at the hover, then one per poll
+        phases = [-40.0, -20.0, -8.0, -3.5, -1.0, 0.4]               # at the hover, per poll, at the handover
+        test, clock = self.hovered(errors, phases, handover_phase=0.0)
+        self.handover(test, clock)
+        # the yaw stick goes right for a balloon to the right (8 us/deg, capped at 60 us) and
+        # keeps trimming inside the 3 deg the handover accepts, until the orbit phase arrives
+        # (the poll that hands over touches nothing; the last 1500 is the centring)
+        self.assertEqual(self.sticks(test), [1560, 1540, 1512, 1500])
+        self.assertAlmostEqual(clock.t - 1000.0, 0.3)
+        info = self.handover_info(test)
+        self.assertEqual((info["phase_at_hover_deg"], info["phase_requested_deg"], info["phase_at_handover_deg"]),
+                         (-40.0, 0.0, 0.4))
+        self.assertEqual((info["bearing_at_hover_deg"], info["bearing_at_trigger_deg"], info["hover_s"]),
+                         (19.0, 1.0, 0.3))
+        # faced, but the orbit phase not reached: the handover waits for it, still trimming
+        test, clock = self.hovered([19.0, 1.0, 1.0, 1.0, 0.5, 0.4], [4.0, 4.0, 4.0, 3.4, 2.0, 0.0],
+                                   handover_phase=0.0)
+        self.handover(test, clock)
+        self.assertEqual(self.sticks(test), [1508, 1508, 1508, 1500])
+        self.assertEqual(self.handover_info(test)["phase_at_handover_deg"], 0.0)
+        # the phase reached, the balloon not yet within 3 deg: the yaw keeps closing
+        test, clock = self.hovered([19.0, 6.0, 3.5, 2.0, 0.5], [0.0] * 6, handover_phase=0.0)
+        self.handover(test, clock)
+        self.assertEqual(self.sticks(test), [1548, 1528, 1500])
+        # near the wrap the shortest phase difference counts
+        test, clock = self.hovered([0.5] * 5, [170.0, 174.0, 176.0, 0.0], handover_phase=178.0)
+        self.handover(test, clock)
+        self.assertEqual((self.sticks(test), test.sample.call_count), ([1500, 1500], 2))
+
+    def test_handover_phase_window_is_three_degrees_each_way(self):
+        self.assertEqual(mission.HANDOVER_PHASE_TOLERANCE_DEG, 3.0)    # 0.42 s at 14 deg/s: the window the hold fires in
+        test, clock = self.hovered([0.5, 0.4, 0.3], [-5.0, -2.5, 0.0], handover_phase=0.0)
+        self.handover(test, clock)                                      # 2.5 deg short: inside
+        self.assertEqual(test.sample.call_count, 1)
+        test, clock = self.hovered([0.5, 0.4, 0.3, 0.2], [-5.0, -3.5, -2.0, 0.0], handover_phase=0.0)
+        self.handover(test, clock)                                      # 3.5 deg short: one poll later
+        self.assertEqual(test.sample.call_count, 2)
+
+    def test_handover_yaw_stick_leads_an_orbiting_balloon(self):
+        # a balloon whose bearing opens at 10 deg/s with a steady 0.8 deg of error: the stick
+        # carries the balloon's bearing rate (3.5 us per deg/s) on top of the 8 us/deg
+        test, clock = self.hovered([0.8] * 10, [-100.0] + [-60.0] * 5 + [2.0, 0.0],
+                                   bearings=[float(k) for k in range(10)], handover_phase=0.0)
+        self.handover(test, clock)
+        # polls 1..5: rate 0, 5, 7.5, 8.75, 9.375 deg/s; then the phase arrives
+        self.assertEqual(self.sticks(test), [1506, 1524, 1533, 1537, 1539, 1500])
+
+    def test_bearing_error_is_signed_from_the_heading_to_the_balloon(self):
+        """Where the yaw stick's sign comes from: positive when the balloon is to the right of the
+        nose (compass heading). The hover tests mock these two helpers; here they run on truth."""
+        test = self.handover_mission()
+
+        def truth(craft_yaw):
+            def gt(name=mission.VEHICLE):
+                if name == mission.TARGET:
+                    return {"pos": (0.0, 100.0, -50.0)}                 # due east of the craft, 47 m up
+                return {"pos": (0.0, 0.0, -3.0), "vel": (0.0, 0.0, 0.0), "rpy": (5.0, -7.0, craft_yaw)}
+            return gt
+        for yaw, expected in ((0.0, 90.0), (90.0, 0.0), (100.0, -10.0), (350.0, 100.0),
+                              (170.0, -80.0), (-170.0, -100.0), (45.0, 45.0)):
+            with self.subTest(yaw=yaw):
+                test.gt = truth(yaw)
+                self.assertAlmostEqual(test.balloon_bearing_deg(), 90.0)   # east, whatever the heading
+                self.assertAlmostEqual(test.bearing_error_deg(), expected)  # roll and pitch play no part
+        # the stick that follows: a balloon 19 deg to the right gets right stick, and one 19 deg to
+        # the left left stick - with the real error feeding the loop
+        test = self.handover_mission(handover_phase=None, face_target=True)
+        clock = SimpleNamespace(t=1000.0)
+        clock.monotonic, clock.sleep = (lambda: clock.t), (lambda s: setattr(clock, "t", clock.t + s))
+        test.gt = truth(71.0)                                            # 19 deg short of the balloon
+        test.handover_phase, test.sample = Mock(return_value=0.0), Mock(return_value={})
+        # (the scripted craft never turns, so the hold runs to its budget and hands over unfaced)
+        self.handover(test, clock)
+        self.assertEqual(set(self.sticks(test)), {1500 + mission.HOVER_YAW_US_MAX, 1500})   # right stick, capped
+        self.assertEqual(test.report["phases"]["hover_handover"]["bearing_at_trigger_deg"], 19.0)
+        test = self.handover_mission(handover_phase=None, face_target=True)
+        test.gt = truth(109.0)                                           # 19 deg past it
+        test.handover_phase, test.sample = Mock(return_value=0.0), Mock(return_value={})
+        self.handover(test, clock)
+        self.assertEqual(set(self.sticks(test)), {1500 - mission.HOVER_YAW_US_MAX, 1500})   # left stick
+        self.assertEqual(test.report["phases"]["hover_handover"]["bearing_at_trigger_deg"], -19.0)
+
+    def test_handover_yaw_stick_sign_is_checked_against_the_heading_it_turns(self):
+        # the balloon 19 deg to the right, but the stick turns the craft the other way (its heading
+        # falls): after HOVER_YAW_SIGN_CHECK_S the stick is reversed, and then closes the error
+        errors = [19.0] + [20.0 + 0.5 * k for k in range(25)] + [4.0, 1.0, 0.3]
+        test, clock = self.hovered(errors, [0.0] * 40, yaw_step=-1.0, handover_phase=0.0)
+        logs = []
+        self.handover(test, clock, logs)
+        sticks = self.sticks(test)
+        self.assertEqual(sticks[:25], [1560] * 25)                 # 19-31 deg right: the capped stick
+        self.assertEqual(sticks[25:], [1468, 1500])
+        self.assertTrue(any("reversing it" in str(c) for c in logs[0].call_args_list))
+        self.assertEqual(self.handover_info(test)["bearing_at_trigger_deg"], 1.0)
+        # a stick that does not turn the craft at all is not a reversed one: it is pushed harder
+        test, clock = self.hovered([5.0] * 56 + [4.0, 1.0, 0.3], [0.0] * 70, handover_phase=0.0)
+        self.handover(test, clock)
+        sticks = self.sticks(test)
+        self.assertEqual((sticks[0], sticks[25], sticks[26]),
+                         (1540, 1540, 1560))                      # 40 us, the same after 2.5 s, then doubled and capped
+        self.assertTrue(all(s >= 1500 for s in sticks), "the stick never flips when the craft does not turn")
+        self.assertEqual(sticks[-3:], [1560, 1560, 1500])
+
+    def test_handover_keeps_the_balloon_faced_for_as_long_as_the_phase_takes(self):
+        # faced from the first poll; the phase comes 13 s later; meanwhile the balloon drifts off
+        # the axis at 13 s - past the 12 s budget - and is steered back (the budget is for the
+        # first acquisition only)
+        errors = [19.0] + [1.0] * 130 + [6.0, 3.0, 1.0, 1.0, 1.0, 1.0]
+        phases = [-100.0] + [-60.0] * 130 + [-30.0, -20.0, -10.0, -4.0, -2.0, 0.5]
+        test, clock = self.hovered(errors, phases, handover_phase=0.0)
+        self.handover(test, clock)
+        self.assertEqual(self.sticks(test), [1508] * 130 + [1548, 1524, 1508, 1508, 1500])
+        info = self.handover_info(test)
+        self.assertEqual((info["hover_s"], info["bearing_at_trigger_deg"]), (13.4, 1.0))
+        # ...and it re-aims whenever the balloon leaves the deadband
+        test, clock = self.hovered([19.0, 1.0, 1.0, 5.0, 2.5, 1.0, 1.0, 1.0],
+                                   [-100.0, -60.0, -60.0, -30.0, -20.0, -10.0, -4.0, -2.0, 0.0],
+                                   handover_phase=0.0)
+        self.handover(test, clock)
+        self.assertEqual(self.sticks(test), [1508, 1508, 1540, 1520, 1508, 1508, 1500])
+
+    def test_handover_without_a_face_or_when_facing_fails(self):
+        # the default (--no-face-target is what a plain handover runs): no yaw command but the
+        # centring; the handover at the phase as asked
+        test, clock = self.hovered([19.0] * 8, [-40.0, -10.0, 3.2, 2.0, 0.0], face_target=False, handover_phase=0.0)
+        self.assertEqual((mission.HOVER_FACING_TOLERANCE_DEG, mission.HOVER_FACING_DEADBAND_DEG), (3.0, 0.5))
+        self.handover(test, clock)
+        self.assertEqual(self.sticks(test), [1500, 1500, 1500])
+        self.assertEqual(self.handover_info(test)["bearing_at_trigger_deg"], 19.0)
+        # facing that gets nowhere: after HOVER_FACING_TIMEOUT_S the handover fires as the craft is
+        test, clock = self.hovered([19.0] * 300, [])
+        logs = []
+        self.handover(test, clock, logs)
+        info = self.handover_info(test)
+        self.assertEqual((info["bearing_at_hover_deg"], info["bearing_at_trigger_deg"]), (19.0, 19.0))
+        self.assertAlmostEqual(info["hover_s"], mission.HOVER_FACING_TIMEOUT_S)
+        self.assertTrue(any("could not be brought onto the camera axis" in str(c) for c in logs[0].call_args_list))
+        self.assertEqual(self.sticks(test), [1560] * 120 + [1500])
+        self.assertNotIn("phase_requested_deg", info)              # no phase asked for
+        # nothing to face, nothing asked: one poll
+        test, clock = self.hovered([0.0, 0.0], [], face_target=False)
+        self.handover(test, clock)
+        self.assertEqual(self.sticks(test), [1500])
+        self.assertEqual(test.sample.call_count, 1)
+
+    def test_mission_phase_is_recorded_at_the_mission_acknowledgement(self):
+        """The trigger costs ~0.65 s and the balloon moves 14 deg/s: the phase the wait ended on is
+        not the one the engagement started with."""
+        test = self.make_mission()
+        test.args = SimpleNamespace(param=[], truth_snap=None, twist_freeze=None)
+        test.stage = "mission"
+        test.gt_hist = []
+        test.min_distance = test.min_visual_distance = None
+        test.ros_iface = Mock(tracker_state=2, control_sequence=7)
+        test.ros_iface.mission_event = (time.monotonic(), 7)
+        test.client = Mock()
+        test.client.getMultirotorState.return_value = SimpleNamespace(timestamp=1)
+        test.launcher, test.rc = None, Mock()
+        test.pulse_rc_trigger = Mock()
+        test.report["phases"]["hover_handover"] = {"phase_at_handover_deg": -2.0, "bearing_at_trigger_deg": 1.0}
+        order = []
+        test.pulse_rc_trigger = Mock(side_effect=lambda *a, **k: order.append("pulse"))
+        test.handover_phase = lambda: order.append("phase") or -6.5
+        test.bearing_error_deg = lambda: order.append("bearing") or 0.4
+        seen = []
+        with patch.object(mission.InterceptMission, "sample",
+                          lambda self: seen.append(1) or (_ for _ in ()).throw(RuntimeError("stop here"))):
+            with self.assertRaisesRegex(RuntimeError, "stop here"):
+                test.run_intercept()
+        # the pulse went out first, the bridge acknowledged, and only then were the phase and the
+        # bearing read - before the first supervision sample of the engagement
+        self.assertEqual((order, seen), (["pulse", "phase", "bearing"], [1]))
+        test.pulse_rc_trigger.assert_called_once()
+        self.assertEqual(test.report["phases"]["hover_handover"],
+                         {"phase_at_handover_deg": -2.0, "bearing_at_trigger_deg": 1.0,
+                          "phase_at_mission_deg": -6.5, "bearing_at_mission_deg": 0.4})
+
+    def test_handover_gives_up_facing_when_the_stick_stops_turning_the_craft(self):
+        """A balloon that merely sweeps across a heading the yaw stick does not turn must not count
+        as 'faced for good': the self-check keeps running while the balloon is off the axis, and
+        once the balloon has been faced a dead stick gives up instead of steering to the deadline."""
+        errors = [19.0] + [19.0] * 10 + [1.0, 0.9] + [19.0] * 16      # the balloon crosses the nose at 1.0-1.1 s
+        phases = [-100.0] + [-60.0] * 26 + [2.0, 0.0]                 # ...and the phase arrives at poll 27
+        test, clock = self.hovered(errors, phases, handover_phase=0.0)
+        logs = []
+        self.handover(test, clock, logs)
+        # polls 1-10 steering; 11-12 the balloon on the axis (still trimmed); 13-26 steering again;
+        # the check at 2.5 s finds a craft that has not turned -> gives up; poll 27 hands over
+        self.assertEqual(self.sticks(test), [1560] * 10 + [1508, 1507] + [1560] * 14 + [1500])
+        self.assertTrue(any("no longer turns the craft towards the balloon" in str(c) for c in logs[0].call_args_list))
+        info = self.handover_info(test)
+        self.assertEqual((info["bearing_at_trigger_deg"], info["hover_s"]), (19.0, 2.6))
+        # a sign check after a quiet stretch measures only the steering since: the balloon held on
+        # the axis for a while and then drifting off is steered, not judged on the quiet time
+        errors = [19.0] + [0.2] * 60 + [6.0] * 20 + [0.3] + [0.2] * 5
+        phases = [0.0] * 90
+        test, clock = self.hovered(errors, phases, handover_phase=0.0)
+        logs = []
+        self.handover(test, clock, logs)
+        self.assertFalse(any("WARNING" in str(c) for c in logs[0].call_args_list), "a working stick is never judged on its quiet time")
+
+    def test_handover_phase_needs_an_orbit_and_must_arrive(self):
+        test = self.handover_mission(handover_phase=0.0)
+        test.args.balloon_motion = "hover"                           # a hovering balloon has no phase
+        with self.assertRaisesRegex(RuntimeError, "--handover-phase needs an orbiting balloon"):
+            test.hold_hover_for_handover()
+        test.rc.set.assert_not_called()
+        test = self.handover_mission(handover_phase=90.0)
+        del test._balloon_center
+        with self.assertRaisesRegex(RuntimeError, "--handover-phase needs an orbiting balloon"):
+            test.hold_hover_for_handover()
+        # one orbit period (20 m at 5 m/s) plus 15 s after the facing budget, then a failure - with
+        # the yaw stick centred
+        test, clock = self.hovered([0.0] * 700, [-40.0] * 700, handover_phase=0.0)
+        with self.assertRaisesRegex(RuntimeError, "did not reach the handover phase 0 deg within 40 s"):
+            self.handover(test, clock)
+        self.assertEqual(set(self.sticks(test)), {1500})             # faced from the start: centred until the failure
+        budget = mission.HOVER_FACING_TIMEOUT_S + 2 * math.pi * 20.0 / 5.0 + 15.0
+        self.assertLessEqual(budget, clock.t - 1000.0)              # the first poll past the deadline
+        self.assertLess(clock.t - 1000.0, budget + 0.11)
+
+    def test_handover_phase_option_is_refused_before_takeoff_unless_it_applies(self):
+        here = Path(mission.__file__).resolve()
+        base = ["--binary", str(here), "--eeprom", str(here)]          # only parsed, nothing is run
+        orbit = ["--no-launcher", "--balloon-motion", "orbit"]
+        args = mission.parse_arguments([*base, *orbit, "--handover-phase", "0"])
+        self.assertEqual((args.handover_phase, args.face_target, args.launcher), (0.0, False, False))
+        self.assertTrue(mission.parse_arguments([*base, *orbit, "--face-target"]).face_target)
+        for refused in ([*orbit, "--handover-phase", "nan"],                  # not a finite angle...
+                        [*orbit, "--handover-phase", "inf"],                  # ...while everything else applies
+                        ["--launcher", "--balloon-motion", "orbit", "--handover-phase", "0"],
+                        ["--interactive", "--balloon-motion", "orbit", "--handover-phase", "0"],
+                        ["--no-launcher", "--handover-phase", "0"],             # a hovering balloon
+                        [*orbit, "--balloon-script", "", "--handover-phase", "0"]):   # an external one
+            with self.subTest(refused=refused), contextlib.redirect_stderr(io.StringIO()), \
+                    self.assertRaises(SystemExit) as error:
+                mission.parse_arguments([*base, *refused])
+            self.assertEqual(error.exception.code, 2)
+
+    def test_airborne_handover_profile_declares_a_standing_start(self):
+        """The hover handover is a standing start for the node (controller.standing_start): its
+        from-rest lateral laws without the boost. A launcher mission never declares it."""
+        def parameters():
+            return {"controller": {"v_pn_ref": 12.0}, "estimation": {}, "control": {}, "physics": {}}
+        base = dict(guidance_speed=20.0, climb_speed=20.0, turn_cap_factor=.8, rate_control_attenuation=False,
+                    max_tilt=None, terminal_floor=None, target_width=None, param=[], guidance_backend="leso")
+        handed, launched = parameters(), parameters()
+        mission.apply_interceptor_profile(handed, SimpleNamespace(**base))
+        mission.apply_interceptor_profile(launched, SimpleNamespace(**base, launcher=True))
+        self.assertIs(handed["controller"]["standing_start"], True)
+        self.assertNotIn("standing_start", launched["controller"])
+        # the from-rest laws are the leso observer's: another backend, or a session in which the
+        # pilot may trigger at speed, does not declare it
+        for other in ({"guidance_backend": "imm_ukf"}, {"guidance_backend": None}, {"interactive": True}):
+            params = parameters()
+            mission.apply_interceptor_profile(params, SimpleNamespace(**{**base, **other}))
+            self.assertNotIn("standing_start", params["controller"], other)
 
     def test_success_requires_hit_return_and_no_error(self):
         passed = {"intercept": {"outcome": "hit"}, "rth": {"outcome": "returned"}}
@@ -1145,11 +1510,15 @@ class InterceptMissionTest(unittest.TestCase):
             test.return_home()
 
     @patch.object(mission.time, "sleep")
-    def test_return_requires_new_ground_contact(self, _sleep):
+    def test_return_does_not_need_a_collision_event_when_the_craft_settles(self, _sleep):
+        # 2026-12-07: a hover flight settled on its home pad and the simulator never set
+        # has_collided (a gentle touchdown). At rest within 2 m of home is what counts.
         test = self.prepare_return(
-            {"pos": (100, -30, -3), "vel": (0, 0, 0), "modes": []}, 99)
-        with self.assertRaisesRegex(RuntimeError, "disarmed before home landing"):
-            test.return_home()
+            {"pos": (100, -30, -3), "vel": (0, 0, 0), "modes": []}, 99)   # stale contact only
+        test.return_home()
+        rth = test.report["phases"]["rth"]
+        self.assertEqual((rth["outcome"], rth["ground_contact"], rth["landing_radius_m"]),
+                         ("returned", False, 2.0))
 
     @patch.object(mission.time, "sleep")
     def test_return_accepts_settled_ground_landing(self, _sleep):
@@ -1167,6 +1536,61 @@ class InterceptMissionTest(unittest.TestCase):
         self.assertFalse(rescue_ready({"modes": [0, 3, 11, 56, 58]}))
 
     @patch.object(mission.time, "sleep")
+    def test_return_accepts_ground_landing_beside_the_launcher(self, _sleep):
+        # The rescue often sets down on the ground next to the launcher, about 2 m below the
+        # mounted home altitude (2026-12-07: home 0.3-1.1 m, height -2.0..-2.2 m, four flights
+        # judged failures). Landing within 2 m of home is a return.
+        test = self.prepare_return(
+            {"pos": (101.3, -29.2, -1.0), "vel": (0, 0, 0), "modes": []}, 200)
+        test.client.simGetCollisionInfo.return_value.position = airsim.Vector3r(101.3, -29.2, -1.0)
+        test.client.simGetCollisionInfo.return_value.object_name = "Landscape_1"
+        test.return_home()
+        rth = test.report["phases"]["rth"]
+        self.assertEqual(rth["outcome"], "returned")
+        self.assertAlmostEqual(rth["home_distance_m"], math.hypot(1.3, 0.8))
+        self.assertAlmostEqual(rth["height_m"], -2.0)                  # 2 m below the mounted home
+        self.assertTrue(rth["ground_contact"])
+        self.assertEqual(rth["ground_contact_info"]["position_ned_m"], (101.3, -29.2, -1.0))
+
+    @patch.object(mission.time, "sleep")
+    def test_return_rejects_landing_farther_than_two_metres_from_home(self, _sleep):
+        test = self.prepare_return(
+            {"pos": (101.9, -30, -3), "vel": (0, 0, 0), "modes": []}, 200)
+        test.client.simGetCollisionInfo.return_value.position = airsim.Vector3r(101.9, -30, -3)
+        test.return_home()                                                 # 1.9 m: inside
+        self.assertEqual(test.report["phases"]["rth"]["outcome"], "returned")
+        self.assertTrue(test.report["phases"]["rth"]["ground_contact"])
+        test = self.prepare_return(
+            {"pos": (102.6, -30, -3), "vel": (0, 0, 0), "modes": []}, 200)
+        with self.assertRaisesRegex(RuntimeError, "disarmed before home landing"):
+            test.return_home()
+
+    @patch.object(mission.time, "sleep")
+    def test_return_rejects_a_disarm_in_the_air_above_home(self, _sleep):
+        # at rest, 1 m above the home altitude (the window's upper edge) and within 2 m when
+        # the motors stop, but not on a surface: it falls
+        landed = {"pos": (100, -30, -2.0), "vel": (0, 0, 0), "modes": [], "rpy": (0, 0, 0)}
+        falling = {"pos": (100, -30, -3.4), "vel": (0, 0, 6), "modes": [], "rpy": (0, 0, 0)}
+        test = self.prepare_return(landed, 200)
+        test.sample = Mock(side_effect=[landed, landed, falling, falling])
+        with self.assertRaisesRegex(RuntimeError, "disarmed in the air .* and fell 1.4 m"):
+            test.return_home()
+        # ... while the same state that stays put is a landing
+        test = self.prepare_return(landed, 200)
+        test.sample = Mock(return_value=landed)
+        test.return_home()
+        self.assertEqual(test.report["phases"]["rth"]["outcome"], "returned")
+
+    def test_landed_at_home_window(self):
+        ok = mission.landed_at_home
+        inside = ((0.0, 0.0, 0.0), (2.0, 0.0, 0.29), (1.9, -2.0, 0.1), (1.9, -3.5, 0.0), (1.0, 1.0, 0.0))
+        for distance, height, speed in inside:                     # height < 0: below the home altitude
+            self.assertTrue(ok(distance, height, speed), (distance, height, speed))
+        outside = ((2.01, 0.0, 0.0), (1.0, 0.3, 0.3), (1.0, -3.51, 0.0), (1.0, 1.01, 0.0))
+        for distance, height, speed in outside:
+            self.assertFalse(ok(distance, height, speed), (distance, height, speed))
+
+    @patch.object(mission.time, "sleep")
     def test_return_fails_without_disarm_edge_off_trigger(self, _sleep):
         test = self.prepare_return(
             {"pos": (100.1, -30.1, -3), "vel": (0, 0, 0), "modes": []}, 200)
@@ -1175,37 +1599,89 @@ class InterceptMissionTest(unittest.TestCase):
             test.return_home()
 
     @patch.object(mission.time, "sleep")
-    def test_target_contact_aloft_cannot_count_as_home_ground_contact(self, _sleep):
+    def test_target_contact_aloft_is_not_recorded_as_the_home_ground_contact(self, _sleep):
+        # the craft itself rests at home: a return; the aloft target contact is not what it
+        # landed on, so the report says so
         test = self.prepare_return(
             {"pos": (100, -30, -3), "vel": (0, 0, 0), "modes": []}, 200)
         test.client.simGetCollisionInfo.return_value.position = airsim.Vector3r(170, -30, -43)
-        with self.assertRaisesRegex(RuntimeError, "disarmed before home landing"):
-            test.return_home()
+        test.return_home()
+        rth = test.report["phases"]["rth"]
+        self.assertEqual((rth["outcome"], rth["ground_contact"], rth["ground_contact_info"]),
+                         ("returned", False, None))
+
+    def landed_home(self, contact_time=200):
+        """prepare_return() with the REAL sample(): a craft standing on its home pad."""
+        test = self.prepare_return({"pos": (100.1, -30.1, -3), "vel": (0, 0, 0), "modes": []},
+                                   contact_time)
+        test.ros_iface = SimpleNamespace(mission_state=False, target_los=None, target_bbox=None,
+                                         tracker_state=-1, imu_quat=None, publish_offboard=Mock(),
+                                         trigger_seen=Mock(return_value=True))
+        test.rc.error = None
+        test.gt = Mock(return_value={"pos": (100.1, -30.1, -3), "vel": (0, 0, 0), "rpy": (0, 0, 0)})
+        test.modes = Mock(return_value=([], 0))
+        test.t0 = 0
+        test.sample = mission.InterceptMission.sample.__get__(test)
+        return test
 
     @patch.object(mission.time, "sleep")
     def test_return_home_proceeds_when_the_balloon_script_has_exited(self, _sleep):
         # The balloon script is allowed to die mid-flight (its own error stays the run's
         # error); the craft still flies home instead of the return failing on sample().
-        test = self.prepare_return(
-            {"pos": (100.1, -30.1, -3), "vel": (0, 0, 0), "modes": []}, 200)
-        test.balloon = Mock()
-        test.balloon.exited.return_value = 1
-        with patch.object(mission, "log") as logged:
-            test.return_home()
+        test = self.landed_home()
+        test.balloon = FakeBalloon(exit_after=0)          # already dead
+        test.return_home()
         self.assertEqual(test.report["phases"]["rth"]["outcome"], "returned")
         self.assertFalse(test.balloon_required)
-        self.assertTrue(any("flying RTH without it" in str(call) for call in logged.call_args_list))
         test.rc.set.assert_called_once_with(
             roll=1500, pitch=1500, yaw=1500, trigger=1000, mode6=2000)
 
     @patch.object(mission.time, "sleep")
     def test_return_home_keeps_supervising_a_balloon_script_that_is_alive(self, _sleep):
-        test = self.prepare_return(
-            {"pos": (100.1, -30.1, -3), "vel": (0, 0, 0), "modes": []}, 200)
-        test.balloon = Mock()
-        test.balloon.exited.return_value = None
+        test = self.landed_home()
+        test.balloon = FakeBalloon()                      # never exits
         test.return_home()
         self.assertTrue(test.balloon_required)
+        self.assertGreater(test.balloon.queries, 3)       # asked on every sample
+
+    @patch.object(mission.time, "sleep")
+    def test_balloon_dying_during_the_return_does_not_abort_it(self, _sleep):
+        test = self.landed_home()
+        test.balloon = FakeBalloon(exit_after=2)          # dies after the return was dialled
+        test.return_home()
+        self.assertEqual(test.report["phases"]["rth"]["outcome"], "returned")
+        self.assertFalse(test.balloon_required)
+
+    def test_balloon_death_before_the_engagement_ends_still_fails_fast(self):
+        test = self.make_mission()
+        test.stage = "mission"
+        test.balloon = FakeBalloon(exit_after=0)
+        with self.assertRaisesRegex(RuntimeError, "balloon exited early"):
+            mission.InterceptMission.sample.__get__(test)()
+        self.assertTrue(test.balloon_required)
+
+    @patch.object(mission.rclpy, "shutdown")
+    def test_run_reports_a_balloon_exit_that_no_sample_saw_after_a_flown_return(self, _shutdown):
+        test = self.make_mission()
+        test.args = SimpleNamespace(balloon_script=None, interactive=False, aim_only=False)
+        test.armed_once = True
+        for name in ("preflight", "start_sitl", "start_ros", "wait_balloon", "align_ground_yaw",
+                     "calibrate_gimbal_aim", "arm_fc", "post_arm_yaw_check", "start_tracking",
+                     "hover_handover", "return_home", "teardown"):
+            setattr(test, name, Mock())
+        test.run_intercept = Mock(return_value={"outcome": "hit"})
+        # Alive through the run's own liveness query (the first), dead by the check after the
+        # return: an exit no sample() raised on.
+        test.balloon = FakeBalloon(exit_after=1)
+        test.balloon.log_path = Path("/tmp/not-created-by-unit-test/balloon.log")
+        test.run()
+        error = test.teardown.call_args.args[0]
+        self.assertIsInstance(error, RuntimeError)
+        self.assertIn("balloon exited early (code 1)", str(error))
+        # ... and a balloon that is still alive leaves the run without that error
+        test.balloon = FakeBalloon()
+        test.run()
+        self.assertIsNone(test.teardown.call_args.args[0])
 
     @patch.object(balloon.airsim, "MultirotorClient")
     def test_balloon_world_standoff_is_converted_to_vehicle_local_coordinates(self, client_class):
@@ -1435,8 +1911,11 @@ class InterceptMissionTest(unittest.TestCase):
         self.assertTrue(any("target ready: motion=orbit" in c.args[0] for c in output.call_args_list))
         sleep.assert_not_called()
 
-    def hold_ticks(self, target, positions, collisions, interceptor=(0, 0, 0)):
+    def hold_ticks(self, target, positions, collisions, interceptor=(0, 0, 0),
+                   interceptor_record=None):
         """Drive hold_orbit() for one tick per balloon position (hover motion, clock at 10 Hz).
+        `collisions`: the balloon's own collision record, one per tick; `interceptor_record`:
+        what the interceptor's record says on every tick (no collision by default).
         Returns the lines the script printed."""
         target.args.motion = "hover"
         target.fly_leg = Mock()
@@ -1447,7 +1926,10 @@ class InterceptMissionTest(unittest.TestCase):
             for i in range(len(positions) + 1)]
         poses = iter([positions[0], *positions])      # first_position, then one per tick
         target.vehicle_position = lambda name: next(poses) if name == balloon.TARGET_NAME else interceptor
-        target.client.simGetCollisionInfo.side_effect = collisions
+        records = iter(collisions)
+        target.client.simGetCollisionInfo.side_effect = lambda vehicle_name: (
+            next(records) if vehicle_name == balloon.TARGET_NAME
+            else interceptor_record or NO_COLLISION)
         target.stop.is_set.side_effect = [False] * len(positions) + [True]
         with patch("builtins.print") as output:
             target.hold_orbit()
@@ -1512,6 +1994,42 @@ class InterceptMissionTest(unittest.TestCase):
         self.hold_ticks(target, [(60, 36, -45), (61, 36, -45), (63, 36, -45)],
                         [NO_COLLISION, INTERCEPTOR_STRIKE, tree])
         self.assertEqual(target.command_velocity.call_count, 3)
+
+    def test_interceptor_own_record_counts_when_the_balloon_s_was_overwritten(self):
+        # AirSim keeps only each vehicle's latest collision: a balloon knocked into a tree
+        # within one loop period loses the "Copter" record. The interceptor's record (it names
+        # the balloon until the interceptor touches something else) still counts.
+        target = self.make_balloon()
+        tree = SimpleNamespace(has_collided=True, time_stamp=102, object_name="Tree")
+        own = SimpleNamespace(has_collided=True, time_stamp=101, object_name="TargetDrone")
+        lines = self.hold_ticks(target, [(60, 36, -45), (63, 36, -45)], [NO_COLLISION, tree],
+                                interceptor=(68, 36, -45), interceptor_record=own)
+        self.assertEqual(target.command_velocity.call_count, 2)
+        self.assertTrue(any("struck by the interceptor" in line for line in lines), lines)
+
+    def test_interceptor_record_naming_something_else_does_not_lift_the_envelope(self):
+        target = self.make_balloon()
+        ground = SimpleNamespace(has_collided=True, time_stamp=101, object_name="Landscape_1")
+        with self.assertRaisesRegex(RuntimeError, "left motion envelope"):
+            self.hold_ticks(target, [(60, 36, -45), (63, 36, -45)], [NO_COLLISION, NO_COLLISION],
+                            interceptor=(60, 6, -45), interceptor_record=ground)
+
+    def test_stale_collision_records_from_before_the_flight_neither_strike_nor_stop(self):
+        # Records older than the flight (left over from an earlier run) must not count.
+        target = self.make_balloon()
+        old_tree = SimpleNamespace(has_collided=True, time_stamp=50, object_name="Tree")
+        old_hit = SimpleNamespace(has_collided=True, time_stamp=50, object_name="TargetDrone")
+        with self.assertRaisesRegex(RuntimeError, "left motion envelope"):   # at the second tick, not before
+            self.hold_ticks(target, [(60, 36, -45), (63, 36, -45)], [old_tree, old_tree],
+                            interceptor=(60, 6, -45), interceptor_record=old_hit)
+        self.assertEqual(target.command_velocity.call_count, 1)   # the on-reference tick was normal
+
+    def test_stale_interceptor_collision_on_the_balloon_does_not_count_as_a_strike(self):
+        target = self.make_balloon()
+        old = SimpleNamespace(has_collided=True, time_stamp=50, object_name="Copter")
+        with self.assertRaisesRegex(RuntimeError, "left motion envelope"):
+            self.hold_ticks(target, [(60, 36, -45), (63, 36, -45)], [old, old],
+                            interceptor=(60, 6, -45))
 
     @patch.object(mission.time, "sleep")
     @patch.object(mission.time, "monotonic", side_effect=itertools.count(1, .25))

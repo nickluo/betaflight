@@ -37,9 +37,9 @@ ORBIT_ALTITUDE_INTEGRAL_MAX = 8.0
 # Until the interceptor has struck it, the balloon must stay within this distance of its
 # motion reference and touch nothing.
 MOTION_ENVELOPE_M = 2.0
-# Struck: the interceptor's collision with the balloon is on record, or it came this close to
-# the balloon's origin. The hit is the event under test: it knocks the balloon off its
-# reference, which then flies back on. So from the strike on, the envelope and the collision
+# Struck: the interceptor's hit is on either vehicle's collision record, or the interceptor came
+# this close to the balloon's origin. The hit is the event under test: it knocks the balloon off
+# its reference, which then flies back on. So from the strike on, the envelope and the collision
 # check no longer apply (2026-12-04: hits that pushed the balloon 2.3 m off its orbit raised
 # "balloon left motion envelope", the script exited and the mission could not fly its return).
 STRIKE_RADIUS_M = 3.0
@@ -312,10 +312,19 @@ class BalloonTarget:
         return error
 
     def struck_by_interceptor(self, collision, pos):
-        """The interceptor's collision with the balloon is on record since it started flying,
-        or the interceptor is within STRIKE_RADIUS_M of the balloon's origin."""
+        """The interceptor hit the balloon since it started flying, or it came within
+        STRIKE_RADIUS_M of the balloon's origin.
+
+        The hit is read from both vehicles: AirSim keeps only each vehicle's latest collision,
+        so a balloon that is knocked into something else within one loop period still counts
+        through the interceptor's own record (which lasts until the interceptor touches
+        something else)."""
         if (collision.has_collided and collision.time_stamp > self.flight_timestamp
                 and collision.object_name == INTERCEPTOR_NAME):
+            return True
+        own = self.client.simGetCollisionInfo(vehicle_name=INTERCEPTOR_NAME)
+        if (own.has_collided and own.time_stamp > self.flight_timestamp
+                and own.object_name == TARGET_NAME):
             return True
         return math.dist(pos, self.vehicle_position(INTERCEPTOR_NAME)) <= STRIKE_RADIUS_M
 

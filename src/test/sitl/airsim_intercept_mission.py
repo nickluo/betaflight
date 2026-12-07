@@ -88,6 +88,13 @@ LINK_WAIT = 30.0
 TRACK_LOCK_WAIT = 45.0
 MISSION_WAIT = 100.0
 RTH_WAIT = 240.0
+# A return has landed when the craft comes to rest on a surface this close to home, horizontally
+# (the home altitude is the launch origin's: for a launcher-mounted start that is about 2 m above
+# the ground beside it, where the rescue often sets down).
+RTH_LANDING_RADIUS_M = 2.0
+RTH_LANDING_HEIGHT_M = (-3.5, 1.0)   # ... and 3.5 m below at most, 1 m above at most, the home
+                                     # altitude (`height` = home altitude minus craft altitude)
+RTH_SETTLE_SAMPLES = 6               # polls after the disarm edge: a landed craft stays, a dropped one falls
 HIT_DISTANCE = 1.0  # m, common-world ground-truth intercept threshold
 ARM_TRIGGER_WAIT = 60.0
 
@@ -247,6 +254,19 @@ def apply_interceptor_profile(params, args):
             # correction. Launch-phase attitude failures (body jammed in / snapped by the tray,
             # FC attitude 8-37 deg off) are a simulator launch-mechanics effect; see
             # doc/leso_dev_plan.md "P7 续 3/5".
+    # A hover handover (--no-launcher, scripted) is a standing start: the craft is at rest when the
+    # mission triggers, as one on its launcher is. Not in an interactive session, where the pilot
+    # may pulse MISSION at any speed. The node's from-rest lateral laws then apply - the
+    # quarantine law (controller.ground_launch_pn) and the observer's two azimuth floors - without
+    # the launch boost (it is already flying). A target crossing while the craft has yet to build
+    # speed is a ground launch's first seconds without its tray: with the airborne law a 5 m/s
+    # orbit engaged at its far point was passed 0.8-0.9 m to the side, every time (2026-12-07,
+    # interleaved: 3 of 3 on the standing-start law at 0.24 m or less to the side).
+    # ...with the leso backend only: the from-rest laws are the observer's, and without them the
+    # node would not call it a standing start.
+    if (not getattr(args, "launcher", False) and not getattr(args, "interactive", False)
+            and getattr(args, "guidance_backend", None) == "leso"):
+        params.setdefault("controller", {})["standing_start"] = True
     controller = params["controller"]
     controller["v_des"] = args.guidance_speed
     controller["v_pn_ref"] = min(args.guidance_speed, controller["v_pn_ref"])
@@ -347,6 +367,43 @@ def rescue_controller(modes):
 def mission_passed(phases, error):
     return (error is None and phases.get("intercept", {}).get("outcome") == "hit"
             and phases.get("rth", {}).get("outcome") == "returned")
+
+
+def landed_at_home(distance, height, velocity):
+    """The return's landing condition at the disarm edge: at rest within RTH_LANDING_RADIUS_M of
+    home horizontally, at an altitude a landed craft can have (a launcher's mounted home is
+    above the ground it sets down on)."""
+    return (distance <= RTH_LANDING_RADIUS_M
+            and RTH_LANDING_HEIGHT_M[0] <= height <= RTH_LANDING_HEIGHT_M[1]
+            and velocity < 0.3)
+
+
+# The handover may fire this far from the orbit phase asked for (the balloon moves 14 deg/s at
+# 20 m / 5 m/s, the supervision polls at 10 Hz).
+HANDOVER_PHASE_TOLERANCE_DEG = 3.0
+# Facing the balloon before the handover, on the yaw stick: the bearing error that counts as
+# faced, the stick per degree of error and per deg/s of the balloon's bearing rate, the stick's cap,
+# how long the stick is trusted before the heading it turned is checked, and how long to keep
+# trying before the handover fires with the craft as it is. (AirSim, Betaflight's default yaw
+# rates: about 0.3-0.4 deg/s of yaw per us of stick.)
+HOVER_FACING_TOLERANCE_DEG = 3.0        # the handover may fire with the balloon this far off
+HOVER_FACING_DEADBAND_DEG = 0.5         # inside this the stick is centred
+HOVER_YAW_US_PER_DEG = 8.0
+HOVER_YAW_US_PER_DEG_S = 3.5
+HOVER_YAW_US_MAX = 60.0
+HOVER_YAW_SIGN_CHECK_S = 2.5
+HOVER_FACING_TIMEOUT_S = 12.0
+
+
+def orbit_phase_deg(pos, center):
+    """Angle (deg, -180..180] of an orbiting balloon about its orbit's centre in the horizontal
+    plane, from north toward east - the angle of its orbit_reference."""
+    return math.degrees(math.atan2(pos[1] - center[1], pos[0] - center[0]))
+
+
+def phase_error_deg(phase, wanted):
+    """Signed shortest angular difference (deg) of two orbit phases."""
+    return (phase - wanted + 180.0) % 360.0 - 180.0
 
 
 def interactive_passed(phases, error):
@@ -639,8 +696,8 @@ class InterceptMission:
         self.sitl = None
         self.processes = []
         self.balloon = None
-        # Cleared once the balloon script has exited: the engagement is over then, and the
-        # return flight must not keep failing on sample()'s liveness check.
+        # Cleared by sample() once the engagement is over (rth/cleanup) and the balloon script
+        # has exited: the return flight must not keep failing on the liveness check.
         self.balloon_required = True
         self.box_ids = []
         self.origin = None
@@ -770,8 +827,18 @@ class InterceptMission:
         self.link_diag, self.link_diag_stamp = diag, now
 
     def sample(self):
-        if self.balloon is not None and getattr(self, "balloon_required", True):
-            self.balloon.check_running()
+        balloon = self.balloon
+        if balloon is not None and getattr(self, "balloon_required", True):
+            if self.stage in ("rth", "cleanup") and balloon.exited() is not None:
+                # The engagement is over, so a balloon script that has died must not abort
+                # the return flight or the landing supervision: stop supervising it. (Before
+                # 2026-12-04 this raised here, the return never started and cleanup disarmed
+                # the craft in the air.) run() still reports the exit as the run's error.
+                log(f"balloon script has exited (code {balloon.exited()}); "
+                    f"no longer supervised during {self.stage}")
+                self.balloon_required = False
+            else:
+                balloon.check_running()
         if self.launcher is not None and self.launcher.error is not None:
             raise RuntimeError(f"launcher actuator failed: {self.launcher.error}")
         if self.rc is not None and self.rc.error is not None:
@@ -1636,7 +1703,140 @@ class InterceptMission:
                   timeout=40, dwell=1.0)
         log(f"hover at {self.origin[2] - self.gt()['pos'][2]:.1f} m; "
             f"tracker={self.ros_iface.tracker_state}")
+        self.hold_hover_for_handover()
         self.airborne_timestamp = self.client.getMultirotorState(vehicle_name=VEHICLE).timestamp
+
+    def handover_phase(self, state=None):
+        """The balloon's angle on its orbit in degrees (None: no orbit of this script's), i.e. the
+        reference's own angle: 0 at the entry point, growing with the balloon's motion. With
+        balloon_y = 0 (the packaged profile) the entry point is the orbit point farthest from the
+        takeoff site, where the balloon crosses the line of sight at its full speed."""
+        center = getattr(self, "_balloon_center", None)
+        if center is None or getattr(self.args, "balloon_motion", "hover") != "orbit":
+            return None
+        pos = state["target_pos"] if state else self.gt(TARGET)["pos"]
+        return orbit_phase_deg(pos, center)
+
+    def balloon_bearing_deg(self):
+        """Compass bearing (deg, -180..180] from the craft to the balloon."""
+        craft, target = self.gt(), self.gt(TARGET)
+        return (math.degrees(math.atan2(target["pos"][1] - craft["pos"][1],
+                                        target["pos"][0] - craft["pos"][0])) + 180.0) % 360.0 - 180.0
+
+    def bearing_error_deg(self):
+        """Signed angle (deg, -180..180] from the craft's heading to the balloon; positive: right."""
+        return (self.balloon_bearing_deg() - self.gt()["rpy"][2] + 180.0) % 360.0 - 180.0
+
+    def hold_hover_for_handover(self):
+        """From the FC's hover to the handover: the pilot's part of a handover from a hover.
+        Face the balloon with the yaw stick and keep it faced; with --handover-phase, wait until
+        the balloon reaches that orbit angle.
+
+        Without the phase the trigger fires as soon as the hover is ready, wherever the balloon
+        is: the takeoff's settling (6-12 s) then picks the geometry, 14 deg/s of orbit later per
+        second.
+
+        Facing (--face-target, off by default). The ground alignment pointed the craft at the
+        balloon before takeoff and the balloon has moved since: 22 of 26 handovers of
+        2026-12-04..07 began with it 18-20 deg off the camera axis (u = 400 of 1536 px), and the
+        interceptor's heading law then sweeps the image at its 0.15 rad/s limit for 2 s. Facing
+        brings it onto the axis (0.5-1.3 deg at the handover, 5 flights), but did not keep the
+        tracker on it - that drops a 16x20 px balloon within 3 s of the trigger either way, and
+        2 of the 3 standing-start flights that began faced were lost in those seconds against 0
+        of 3 unfaced - so it is not the default until it has flown more."""
+        info = self.report["phases"].setdefault("hover_handover", {})
+        wanted = getattr(self.args, "handover_phase", None)
+        facing = getattr(self.args, "face_target", False)
+        start = time.monotonic()
+        acquire_deadline = start + HOVER_FACING_TIMEOUT_S   # to bring the balloon onto the axis
+        deadline = acquire_deadline
+        if wanted is not None:
+            phase = self.handover_phase()
+            if phase is None:
+                raise RuntimeError("--handover-phase needs an orbiting balloon started by this script "
+                                   "(--balloon-motion orbit)")
+            info["phase_at_hover_deg"] = round(phase, 1)
+            deadline += 2 * math.pi * self.args.balloon_orbit_radius / self.args.balloon_orbit_speed + 15.0
+        error = self.bearing_error_deg()
+        info["bearing_at_hover_deg"] = round(error, 1)
+        if facing and abs(error) > HOVER_FACING_TOLERANCE_DEG:
+            log(f"hover: yawing {abs(error):.1f} deg to face the balloon")
+        # The yaw stick is a rate command: right (above 1500 us) for a balloon to the right of the
+        # compass heading, proportional to the bearing error, plus the balloon's own bearing rate
+        # so the nose keeps up with an orbiting balloon instead of trailing it. While the balloon is
+        # off the axis, the heading the stick actually turns is checked against that (a reversed
+        # channel is flipped, a dead one pushed harder, and after the balloon was faced once a dead
+        # one gives up) - never while it is held on the axis: a craft holding it there does not
+        # turn, and must not be pushed.
+        # HOVER_FACING_TIMEOUT_S only bounds bringing the balloon onto the axis the first time:
+        # once there, the stick keeps it there for as long as the phase takes.
+        drive, reversed_once = 1.0, False
+        check = dict(t=start, yaw=self.gt()["rpy"][2], error=error)
+        last_bearing, last_t, rate = None, start, 0.0
+        acquired, gave_up, faced = False, False, False
+        try:
+            while True:
+                state = self.sample()                 # the supervision the other waits run
+                error = self.bearing_error_deg()
+                bearing = self.balloon_bearing_deg()
+                now = time.monotonic()
+                if last_bearing is not None and now > last_t:
+                    rate += 0.5 * ((bearing - last_bearing + 180.0) % 360.0 - 180.0) / (now - last_t) - 0.5 * rate
+                last_bearing, last_t = bearing, now
+                phase_ok = (wanted is None or
+                            abs(phase_error_deg(self.handover_phase(state), wanted)) <= HANDOVER_PHASE_TOLERANCE_DEG)
+                faced = False
+                if facing and not gave_up:
+                    faced = abs(error) <= HOVER_FACING_TOLERANCE_DEG
+                    acquired = acquired or faced
+                    if not faced and not acquired and now >= acquire_deadline:
+                        gave_up = True
+                        log(f"WARNING: the balloon could not be brought onto the camera axis in "
+                            f"{HOVER_FACING_TIMEOUT_S:.0f} s; the handover fires with the craft as it is")
+                if phase_ok and (faced or not facing or gave_up):
+                    break
+                if now >= deadline:
+                    if facing and not faced and not gave_up:
+                        raise RuntimeError(f"balloon did not come to the handover with the balloon within "
+                                           f"{HOVER_FACING_TOLERANCE_DEG:.0f} deg of the camera axis in "
+                                           f"{deadline - acquire_deadline:.0f} s of hover")
+                    raise RuntimeError(f"balloon did not reach the handover phase {wanted:g} deg within "
+                                       f"{deadline - acquire_deadline:.0f} s of hover")
+                if facing and not gave_up and abs(error) > HOVER_FACING_DEADBAND_DEG:   # off the axis: steer
+                    demand = max(-HOVER_YAW_US_MAX, min(HOVER_YAW_US_MAX,
+                                                        drive * (HOVER_YAW_US_PER_DEG * error
+                                                                 + HOVER_YAW_US_PER_DEG_S * rate)))
+                    if not reversed_once and (not acquired or not faced) and \
+                            now - check["t"] >= HOVER_YAW_SIGN_CHECK_S:
+                        turned = (self.gt()["rpy"][2] - check["yaw"] + 180.0) % 360.0 - 180.0
+                        if turned * check["error"] < -0.5:      # it turned away from the balloon
+                            reversed_once = True
+                            log("WARNING: the yaw stick turns the craft away from the balloon; reversing it")
+                        elif abs(turned) < 0.5 and abs(error) > 0.7 * abs(check["error"]):
+                            if acquired:
+                                # the balloon only swept across a heading the stick does not turn
+                                gave_up = True
+                                log("WARNING: the yaw stick no longer turns the craft towards the balloon; "
+                                    "the handover fires with the craft as it is")
+                            else:
+                                drive *= 2.0                     # it did not turn: push harder
+                        check = dict(t=now, yaw=self.gt()["rpy"][2], error=error)
+                    self.rc.set(yaw=int(round(1500 + (-demand if reversed_once else demand))))
+                else:
+                    self.rc.set(yaw=1500)
+                    # a check after a quiet stretch measures only the steering that came since
+                    check = dict(t=now, yaw=self.gt()["rpy"][2], error=error)
+                time.sleep(0.1)
+        finally:
+            self.rc.set(yaw=1500)
+        info.update(bearing_at_trigger_deg=round(error, 1), hover_s=round(time.monotonic() - start, 1))
+        if wanted is not None:
+            phase = self.handover_phase()
+            info.update(phase_requested_deg=wanted, phase_at_handover_deg=round(phase, 1))
+            log(f"handover at orbit phase {phase:.1f} deg (asked {wanted:g} deg), balloon "
+                f"{error:+.1f} deg off the camera axis, after {info['hover_s']:.1f} s of hover")
+        else:
+            log(f"handover: balloon {error:+.1f} deg off the camera axis, after {info['hover_s']:.1f} s of hover")
 
     def release_launcher_on_command(self, control_before_launch, start, result):
         hold = getattr(self.args, "launcher_release_delay", 0.0)
@@ -1714,6 +1914,12 @@ class InterceptMission:
         if event is None:
             raise RuntimeError("MISSION supervision requires a bridge RC trigger acknowledgement")
         event_time, control_before_launch = event
+        handover = self.report["phases"].get("hover_handover") or {}
+        if handover.get("phase_at_handover_deg") is not None:
+            # The balloon moves about 14 deg/s and the trigger costs 0.65 s: what the engagement
+            # started with, next to the phase the wait ended on.
+            handover["phase_at_mission_deg"] = round(self.handover_phase(), 1)
+            handover["bearing_at_mission_deg"] = round(self.bearing_error_deg(), 1)
         if "launcher_release_s" in result:
             result["launcher_release_s"] -= event_time - start
         start = event_time
@@ -1987,13 +2193,6 @@ class InterceptMission:
                 log("launcher never released; disarm via the AUX3 switch when done")
             self.report["phases"]["rth"] = {"outcome": "not-launched-home"}
             return
-        if self.balloon is not None and self.balloon.exited() is not None:
-            # The balloon script raised and parked the target (anything from a staging
-            # collision to a post-strike fault). The engagement is over either way: fly the
-            # return instead of failing it on sample()'s liveness check. The run still
-            # reports the balloon's exit as its error.
-            log(f"balloon script has exited (code {self.balloon.exited()}); flying RTH without it")
-            self.balloon_required = False
         self.stop_live_mission()
         if not dial_engaged:
             if self.rc is None:
@@ -2065,14 +2264,17 @@ class InterceptMission:
                            state["vel"], state["rpy"])
             rth_report["quality"] = quality.summary()
             collision = self.client.simGetCollisionInfo(vehicle_name=VEHICLE)
+            # Reported, not required: the simulator does not register every gentle touchdown
+            # (2026-12-07, a hover flight that settled on its home pad with has_collided False).
             contact_at_home = (
                 self.airborne_timestamp is not None
                 and collision.has_collided
                 and collision.time_stamp > self.airborne_timestamp
                 and collision.normal.z_val < -0.5
                 and math.hypot(collision.position.x_val - self.origin[0],
-                               collision.position.y_val - self.origin[1]) < 8
-                and abs(collision.position.z_val - self.origin[2]) < 1)
+                               collision.position.y_val - self.origin[1]) <= RTH_LANDING_RADIUS_M
+                and -RTH_LANDING_HEIGHT_M[1] <= collision.position.z_val - self.origin[2]
+                <= -RTH_LANDING_HEIGHT_M[0])
             if contact_at_home:
                 ground_contact = True
                 ground_contact_info = {
@@ -2084,28 +2286,47 @@ class InterceptMission:
                     f"alt {height:5.1f} m |v| {velocity:4.1f} m/s modes={state['modes']}")
                 next_log += 5.0
             if 0 not in state["modes"]:
-                if distance < 8 and abs(height) < 1 and velocity < 0.3 and ground_contact:
+                if landed_at_home(distance, height, velocity):
                     # 落地上锁边沿必须让桥自动发布 tracker OFF（与 RTH 开头的
                     # 手动 OFF 区分：只认上锁前一个轮询之后收到的帧）。
                     if not self.wait_for_trigger("OFF", disarm_since, 5.0):
                         raise RuntimeError("disarm edge did not auto-publish "
                                            "/fpv/tracker_trigger OFF (bridge)")
+                    # At rest within the landing radius is what the disarm edge shows; a craft
+                    # that was cut off in the air there is still falling, so watch it settle.
+                    settled, z_settled = self.settled_after_disarm(state["pos"][2])
+                    if not settled:
+                        raise RuntimeError(
+                            f"disarmed in the air {distance:.1f} m from home at height {height:.1f} m "
+                            f"and fell {state['pos'][2] - z_settled:.1f} m")
                     log(f"RTH complete: home {distance:.1f} m, |v| {velocity:.2f} m/s, disarmed "
                         "(tracker auto-OFF confirmed)")
                     self.report["phases"]["rth"] = {
                         "outcome": "returned", "home_distance_m": distance,
                         "height_m": height, "speed_m_s": velocity,
-                        "auto_disarmed": True, "ground_contact": True,
+                        "landing_radius_m": RTH_LANDING_RADIUS_M,
+                        "auto_disarmed": True, "ground_contact": ground_contact,
                         "ground_contact_info": ground_contact_info,
                         "disarm_trigger_off": True,
                         "quality": quality.summary(),
                         "duration_s": time.monotonic() - start}
                     return
-                raise RuntimeError(f"disarmed before home landing: home={distance:.1f} m "
-                                   f"height={height:.1f} m speed={velocity:.2f} m/s")
+                raise RuntimeError(f"disarmed before home landing (landed means at rest within "
+                                   f"{RTH_LANDING_RADIUS_M:.1f} m of home, on the ground): "
+                                   f"home={distance:.1f} m height={height:.1f} m speed={velocity:.2f} m/s")
             disarm_since = time.monotonic()
             time.sleep(0.2)
         raise RuntimeError(f"RTH did not conclude (closest home distance {closest:.1f} m)")
+
+    def settled_after_disarm(self, z_at_disarm):
+        """(settled, z now): a craft that disarmed on a surface stays within 0.3 m of its
+        altitude for the next polls; one that disarmed in the air falls."""
+        for _ in range(RTH_SETTLE_SAMPLES):
+            time.sleep(0.1)
+            state = self.sample()
+            if abs(state["pos"][2] - z_at_disarm) > 0.3:
+                return False, state["pos"][2]
+        return True, z_at_disarm
 
     def supervise_degraded_rth(self, start):
         """Supervise the no-GPS-fix degrade descent. The firmware lands the
@@ -2318,10 +2539,6 @@ class InterceptMission:
             with contextlib.suppress(Exception):
                 dump_attitude_trace(self.client, self.workdir, "_final")
         if self.rc is not None:
-            if self.balloon is not None and self.balloon.exited() is not None:
-                # The target is parked and nothing is left to supervise about it; sample()
-                # below must keep working (it would raise on the dead process).
-                self.balloon_required = False
             airborne = False
             if self.armed_once and self.origin is not None:
                 with contextlib.suppress(Exception):
@@ -2463,6 +2680,13 @@ class InterceptMission:
                         log(f"RTH FAIL: {exc}")
                         self.report["phases"]["rth"] = {"outcome": "failed", "error": str(exc)}
                         error = error or exc
+                    if self.balloon is not None and self.balloon.exited() is not None:
+                        # The return may have been flown without the balloon script (sample()
+                        # stops supervising it once the engagement is over): its exit, even if
+                        # no sample saw it happen, is still this run's error.
+                        error = error or RuntimeError(
+                            f"balloon exited early (code {self.balloon.exited()}); "
+                            f"log={self.balloon.log_path}")
                 else:
                     log("collision emergency stop; RTH inhibited" if self.hard_collision
                         else "never armed; skipping RTH")
@@ -2549,6 +2773,20 @@ def parse_arguments(argv=None):
                         help="dynamic target tangential speed (m/s)")
     parser.add_argument("--balloon-min-alt", type=float, default=40.0,
                         help="minimum target altitude above the launch origin (m); 0 allows a\nground-level target for the missile-mode dive geometry (--max-tilt 95).")
+    parser.add_argument("--face-target", action=argparse.BooleanOptionalAction, default=False,
+                        help="airborne handover (--no-launcher): in the hover, yaw until the camera looks at "
+                             "the balloon and keep it there until the trigger (the balloon has moved since "
+                             "the ground alignment: about 19 deg off the axis otherwise). Off by default: it "
+                             "brings the balloon onto the axis (+0.5..+1.3 deg at the handover, 4 flights) "
+                             "but did not keep the tracker on it - 2 of 3 standing-start flights that began "
+                             "faced were lost in the first seconds, against 0 of 3 that began unfaced")
+    parser.add_argument("--handover-phase", type=float, default=None, metavar="DEG",
+                        help="airborne handover (--no-launcher, orbiting balloon): hold the hover until the "
+                             "balloon reaches this orbit angle, then trigger MISSION: 0 = the orbit point "
+                             "entry point - which, with balloon_y = 0 as in the packaged profile, is the "
+                             "orbit point farthest from the takeoff site, where the balloon crosses the line "
+                             "of sight at full speed; 90/180/270 = a quarter, half, three quarters of an "
+                             "orbit on. Default: trigger as soon as the hover is ready, wherever it is")
     parser.add_argument("--launch-x", type=float, default=0.0,
                         help="airborne handover (--no-launcher): ground launch X in Copter-local NED (m); "
                              "the target is placed relative to this point. Default 0 = the Copter's own start, "
@@ -2646,6 +2884,14 @@ def parse_arguments(argv=None):
         args.pitch_aim = 10.0
     if args.interactive and args.aim_only:
         parser.error("--interactive and --aim-only are mutually exclusive")
+    if args.handover_phase is not None:
+        # the handover hold runs between the scripted hover and the trigger, and nowhere else:
+        # refuse before anything takes off
+        if (args.launcher or args.interactive or not args.balloon_script
+                or args.balloon_motion != "orbit" or not math.isfinite(args.handover_phase)):
+            parser.error("--handover-phase needs an airborne handover (--no-launcher, not "
+                         "--interactive) of a balloon this script orbits (--balloon-motion orbit), "
+                         "and a finite angle in degrees")
     if not math.isfinite(args.interactive_timeout) or args.interactive_timeout <= 0:
         parser.error("--interactive-timeout must be finite and positive")
     if not 0 < args.guidance_speed <= 80 or not 0 < args.climb_speed <= 25:

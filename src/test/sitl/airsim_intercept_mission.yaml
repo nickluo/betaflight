@@ -18,13 +18,13 @@ balloon_orbit_radius: 20.0
 balloon_orbit_speed: 5.0
 
 # Airborne handover (--no-launcher): ground takeoff point in Copter-local NED (= world NED on
-# this map). In the sparse woodland 141 m north of the launch site, 6 m west of its axis, on the
-# line of a derelict fence 10 m east of the road: the craft perches on the fallen branches about
-# 0.7 m above the sand. Open sand to the north, so the balloon sector (about 27-40 deg up for a
-# 20 m orbit) is clear sky. The Copter's own start (0, 0) is inside the forest, where trees block
-# the view of the balloon. Unused with the launcher.
-launch_x: -257.0
-launch_y: -4.0
+# this map). In the sparse woodland 143 m north of the launch site, 4 m west of its axis, on
+# open sand 2 m east of a derelict fence that runs along the road (the fence line itself is
+# piled with fallen branches). Open sand to the north, so the balloon sector (about 27-40 deg up
+# for a 20 m orbit) is clear sky. The Copter's own start (0, 0) is inside the forest, where trees
+# block the view of the balloon. Unused with the launcher.
+launch_x: -255.0
+launch_y: -2.0
 launcher: true
 launcher_release_delay: 0.0   # launch hold, stands in for a latch (default 0 = release at once)
 reference_camera: CineCameraActor_0

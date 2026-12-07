@@ -1,0 +1,978 @@
+#!/usr/bin/env python3
+"""Offline tests of airsim_scenario_batch.py: commands, truth geometry, artifact analysis, verdicts
+and the summary. No simulator and no ROS are needed."""
+
+import contextlib
+import csv
+import io
+import json
+import math
+import subprocess
+import sys
+import tempfile
+import textwrap
+import threading
+import time
+import types
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
+import airsim_scenario_batch as batch
+
+TRUTH_HEADER = batch.TRUTH_COLUMNS
+
+
+def truth_rows(samples):
+    """[(t, c_pos, c_vel, t_pos, t_vel)] -> rows as read_truth() returns them."""
+    return [(t, *c_pos, *c_vel, *t_pos, *t_vel) for t, c_pos, c_vel, t_pos, t_vel in samples]
+
+
+def straight_pass(offset_y=0.0, below=0.5, speed=20.0, target_speed=5.0, t_closest=102.5,
+                  start=100.0, end=105.0, dt=0.025):
+    """The interceptor flies +x at `speed` and the target +x at `target_speed`, abreast at
+    t_closest; the target then sits `offset_y` beside and `below` above the interceptor's track:
+    a free pass whose closest approach is hypot(offset_y, below)."""
+    samples = []
+    t = start
+    while t <= end + 1e-9:
+        samples.append((t, (speed * (t - t_closest), offset_y, -50.0), (speed, 0.0, 0.0),
+                        (target_speed * (t - t_closest), 0.0, -50.0 - below), (target_speed, 0.0, 0.0)))
+        t += dt
+    return truth_rows(samples)
+
+
+def child_start_time(proc):
+    return batch.process_start_time(proc.pid) or 0.0
+
+
+def judged(scenario, flights, criteria=None):
+    return {criterion: (ok, detail) for criterion, ok, detail in
+            batch.judge(scenario, batch.scenario_stats(flights), criteria or batch.Criteria())}
+
+
+class ScenarioBatchTest(unittest.TestCase):
+    def test_five_scenarios_build_their_mission_commands(self):
+        self.assertEqual(list(batch.SCENARIOS), ["acceptance", "latch", "fast", "user", "hover"])
+        opts = SimpleNamespace(config=Path("profile.yaml"), extra=["--pitch-aim", "10"],
+                               host="127.0.0.1", rpc_port=41451)
+        argv = batch.mission_command(batch.SCENARIOS["latch"], 2, "/tmp/b", opts)
+        self.assertEqual(argv[:2][1], str(batch.MISSION))
+        for flag, value in (("--config", str(Path("profile.yaml").resolve())),
+                            ("--host", "127.0.0.1"), ("--rpc-port", "41451"),
+                            ("--guidance-backend", "leso"), ("--balloon-motion", "orbit"),
+                            ("--balloon-orbit-radius", "10.0"), ("--balloon-orbit-speed", "3.0"),
+                            ("--guidance-speed", "60.0"), ("--launcher-release-delay", "0.5"),
+                            ("--workdir", "/tmp/b/latch_r2/mission")):
+            self.assertEqual(argv[argv.index(flag) + 1], value, flag)
+        self.assertIn("--no-interactive", argv)                 # the profile says interactive: true
+        self.assertEqual(argv[-2:], ["--pitch-aim", "10"])          # --extra comes last: it can override
+        hover = batch.mission_command(batch.SCENARIOS["hover"], 1, "/tmp/b", opts)
+        self.assertIn("--no-launcher", hover)
+        self.assertNotIn("--launcher-release-delay", hover)
+        self.assertTrue(all(not s.airborne for k, s in batch.SCENARIOS.items() if k != "hover"))
+
+    def test_scenario_selection_rejects_unknown_names_and_keeps_order(self):
+        self.assertEqual(batch.parse_scenarios("hover,fast,hover"), ["hover", "fast"])
+        self.assertEqual(batch.parse_scenarios(""), list(batch.SCENARIOS))
+        with self.assertRaises(Exception):
+            batch.parse_scenarios("latch,noise")
+
+    def test_free_pass_reports_its_closest_approach(self):
+        rows = straight_pass(offset_y=0.3, below=0.6)
+        result = batch.pre_strike_pass(rows, 100.0, 105.0)
+        self.assertFalse(result["strike"])
+        self.assertAlmostEqual(result["miss_m"], math.hypot(0.3, 0.6), places=5)
+        self.assertAlmostEqual(result["up_m"], 0.6, places=5)       # interceptor below the target
+        # The interceptor passes 0.3 m east of a northbound target: the target is to the left of
+        # its heading, so cross is negative (summarize.contact_geometry's sign convention).
+        self.assertAlmostEqual(result["cross_m"], -0.3, places=5)
+        self.assertAlmostEqual(batch.pre_strike_pass(straight_pass(offset_y=-0.3), 100.0, 105.0)["cross_m"],
+                               0.3, places=5)
+        self.assertAlmostEqual(result["closest_m"], math.hypot(0.3, 0.6), places=5)
+        self.assertAlmostEqual(result["t_closest"], 102.5, places=5)
+
+    def test_pass_geometry_comes_from_the_truth_inside_the_window_only(self):
+        rows = straight_pass() + [                         # a later, closer approach of a parked pair
+            (110.0, 0.0, 0.0, -50.0, 0.0, 0.0, 0.0, 0.0, 0.0, -50.2, 0.0, 0.0, 0.0)]
+        self.assertAlmostEqual(batch.pre_strike_pass(rows, 100.0, 105.0)["miss_m"], 0.5, places=5)
+        self.assertIsNone(batch.pre_strike_pass(rows[:3], 100.0, 105.0))
+        self.assertIsNone(batch.pre_strike_pass([], 100.0, 105.0))
+
+    def test_strike_response_is_removed_from_the_pass(self):
+        # Before the strike: a free pass that would come within hypot(0.4, 0.5) = 0.64 m. The
+        # strike (speed 20 -> 10 m/s between two samples at x = -1 m) is followed by the recorded
+        # minimum 0.1 m from the target: the collision response, not where the guidance aimed.
+        rows = straight_pass(offset_y=0.4, below=0.5, target_speed=0.0)
+        cut = next(i for i, r in enumerate(rows) if r[1] >= -1.0)
+        strike_rows = [rows[i] for i in range(cut + 1)]
+        for k in range(1, 5):                               # 11.6 m/s, straight onto the target
+            strike_rows.append((strike_rows[-1][0] + 0.025, -1.0 + 0.25 * k, 0.4 - 0.1 * k, -50.0 - 0.125 * k,
+                                10.0, -4.0, -5.0, 0.0, 0.0, -50.5, 0.0, 0.0, 0.0))
+        tail = strike_rows[-1]
+        for k in range(1, 40):                              # at rest on the target
+            strike_rows.append((tail[0] + 0.025 * k, *tail[1:4], 0.0, 0.0, 0.0, *tail[7:10], 0.0, 0.0, 0.0))
+        result = batch.pre_strike_pass(strike_rows, 100.0, 110.0)
+        self.assertTrue(result["strike"])
+        self.assertLess(result["closest_m"], 0.2)           # the recorded minimum lies after the strike
+        self.assertAlmostEqual(result["miss_m"], math.hypot(0.4, 0.5), places=2)
+        self.assertAlmostEqual(result["up_m"], 0.5, places=2)
+
+    def test_pass_ignores_samples_that_are_not_finite(self):
+        rows = straight_pass(offset_y=0.3, below=0.6)
+        rows.insert(len(rows) // 2, (102.5, float("nan"), 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0))
+        rows.insert(len(rows) // 3, (101.0, 1.0e8, 1.0e8, 1.0e8, 1.0e8, 1.0e8, 1.0e8, 0.0, 0.0, -50.6, 0.0, 5.0, 0.0))
+        result = batch.pre_strike_pass(rows, 100.0, 105.0)
+        self.assertAlmostEqual(result["miss_m"], math.hypot(0.3, 0.6), places=5)
+        self.assertIsNone(batch.pre_strike_pass([(101.0, float("nan")) + (0.0,) * 12] * 10, 100.0, 105.0))
+
+    def missions_alive_guard(self):
+        """Belt over the hermetic wrapper below: a test that makes the batch scan and stop
+        processes does not run at all while a real mission is alive on this machine."""
+        if batch.mission_processes():
+            self.skipTest("a mission is running on this machine: this test must not touch it")
+
+    def hermetic_processes(self, root):
+        """Hermetic by force: the batch finds mission processes by script NAME, and its cleanup
+        stops whatever it finds that was not there before. A real flight running on this machine
+        while a test ran was killed that way (2026-12-07), so inside this context the batch sees
+        only processes whose command line names this test's own temporary directory."""
+        real_argv = batch.process_argv
+
+        def argv_of_this_test_only(pid):
+            argv = real_argv(pid)
+            return argv if any(str(root) in part for part in argv) else []
+
+        return patch.object(batch, "process_argv", argv_of_this_test_only)
+
+    def test_ctrl_c_during_a_flight_stops_the_mission_and_keeps_the_flights_record(self):
+        self.missions_alive_guard()
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            # the stand-in mission leaves a child behind (as a real one leaves SITL, the ROS
+            # launch and the balloon script), then runs for half a minute
+            (root / "airsim_balloon_target.py").write_text("import time\nwhile True:\n    time.sleep(0.2)\n")
+            (root / "airsim_intercept_mission.py").write_text(textwrap.dedent("""
+                import os, subprocess, sys, time
+                subprocess.Popen([sys.executable, os.path.join(os.path.dirname(__file__), "airsim_balloon_target.py")])
+                time.sleep(30)
+            """))
+            (root / "profile.yaml").write_text("launcher: true\n")
+            opts = SimpleNamespace(config=root / "profile.yaml", host="127.0.0.1", rpc_port=41451, extra=[],
+                                   ros_domain=79, env={}, truth_hz=100.0, timeout=60.0)
+            real_popen = subprocess.Popen
+            interrupts = []
+
+            def popen_whose_wait_is_interrupted(*args, **kwargs):
+                proc = real_popen(*args, **kwargs)
+                real_wait = proc.wait
+
+                def wait(timeout=None):
+                    if len(interrupts) < 2:
+                        interrupts.append(time.time())   # Ctrl-C while the mission ran, and again in the cleanup
+                        if len(interrupts) == 1:
+                            orphan = []                  # ...once the mission has started its child
+                            deadline = time.monotonic() + 10.0
+                            while time.monotonic() < deadline and not orphan:
+                                orphan = [pid for pid, name in batch.mission_processes()
+                                          if name == "airsim_balloon_target.py"]
+                                time.sleep(0.05)
+                        raise KeyboardInterrupt
+                    return real_wait(timeout=timeout)
+                proc.wait = wait
+                return proc
+
+            with self.hermetic_processes(root):
+                before = {pid for pid, _ in batch.mission_processes()}
+                left = None
+                try:
+                    with patch.object(batch, "MISSION", root / "airsim_intercept_mission.py"), \
+                            patch.dict(sys.modules, {"cosysairsim": self.fake_airsim()}), \
+                            patch.object(batch.subprocess, "Popen", popen_whose_wait_is_interrupted), \
+                            contextlib.redirect_stdout(io.StringIO()):
+                        with self.assertRaises(KeyboardInterrupt):
+                            batch.fly(batch.SCENARIOS["hover"], 1, root / "out", opts, None)
+                    # read before this test's own cleanup, so it is fly() that is judged
+                    left = {pid for pid, _ in batch.mission_processes()} - before
+                finally:              # whatever a regression leaves behind is not left to the next test
+                    batch.terminate([pid for pid, _ in batch.mission_processes() if pid not in before])
+                # even a second Ctrl-C during the cleanup: the batch itself stopped the mission's
+                # child, left nothing behind, and kept the record
+                self.assertEqual(left, set())
+            recorded = json.loads((root / "out" / "hover_r1" / "batch.json").read_text())
+            self.assertEqual([leftover["name"] for leftover in recorded["leftovers"]], ["airsim_balloon_target.py"])
+            self.assertEqual((recorded["returncode"], recorded["timed_out"]), (None, False))
+            self.assertGreaterEqual(recorded["truth_samples"], 1)
+
+    def test_mission_window_from_events_and_from_the_console(self):
+        with tempfile.TemporaryDirectory() as directory:
+            events = Path(directory) / "events.csv"
+            events.write_text("t_wall,mission_state\n1000.5,0\n1010.25,1\n1019.75,0\n")
+            self.assertEqual(batch.mission_window(events, "", [(999.0,) * 13], None), (1010.25, 1020.75))
+            events.write_text("t_wall,mission_state\n1000.5,0\n1010.25,1\n")     # never switched off
+            self.assertEqual(batch.mission_window(events, "", [(999.0,) * 13, (1030.0,) * 13], None),
+                             (1010.25, 1031.0))
+            events.unlink()
+            reference = batch.time.mktime((2026, 12, 4, 12, 0, 0, 0, 0, -1)) + 0.9
+            console = ("[mission 12:00:01] bridge emitted MISSION after simulated AUX4 pulse\n"
+                       "[mission 12:00:09] INTERCEPT: closest approach 0.58 m (interpolated 0.55 m, t+7.3 s)\n")
+            self.assertEqual(batch.mission_window(events, console, [], reference),
+                             (reference - 0.9, reference - 0.9 + 10.0))
+            # with truth the window runs to the end of the recording: after "target lost" the craft
+            # may keep closing for a moment
+            self.assertEqual(batch.mission_window(events, console, [(99.0,) * 13, (107.5,) * 13], reference),
+                             (reference - 0.9, 107.5))
+            self.assertIsNone(batch.mission_window(events, "[mission 12:00:01] hover at 3.0 m", [], reference))
+
+    def make_flight(self, directory, name, scenario, *, outcome="hit", closest=0.58, rth="returned",
+                    error=None, ground_launch=1, boost="by the latch release", balloon="knocked",
+                    samples=None, events=((99.0, 0), (100.0, 1), (105.0, 0)), console_extra="", timed_out=False,
+                    console_outcome="INTERCEPT: closest approach 0.58 m (interpolated 0.55 m, t+7.3 s)",
+                    standing_start="auto", report=None):
+        flight = Path(directory) / name
+        (flight / "mission").mkdir(parents=True)
+        intercept = {"outcome": outcome, "closest_distance_m": closest, "duration_s": 7.3}
+        (flight / "mission" / "report.json").write_text(json.dumps(report if report is not None else {
+            "phases": {"intercept": intercept, "rth": {"outcome": rth, "error": error}},
+            "error": error, "passed": outcome == "hit" and rth == "returned" and error is None}))
+        if standing_start == "auto":                  # what the node logs for a handover
+            standing_start = int(scenario.airborne and ground_launch == 0)
+        (flight / "mission" / "interceptor.log").write_text(
+            ("[INFO] Ground launch detected (landed state ON_GROUND)\n" if ground_launch else "")
+            + ("[INFO] Standing start (triggered in the air, controller.standing_start): from-rest lateral "
+               "laws, no launch boost\n" if standing_start else "")
+            + (f"[INFO] Launch boost ended at t+0.271 s {boost}: body-axis acceleration 0.5 .. 1.2\n"
+               if boost and ground_launch else ""))
+        if balloon is not None:                    # None: the script never wrote a log
+            text = "[balloon] t=  5.0s pos=(1, 2, 3)\n"
+            if balloon != "none":
+                text += "[balloon] struck by the interceptor at t= 31.2s position=(1, 2, 3)\n"
+            if balloon == "knocked":
+                text += "[balloon] back on the orbit reference 4.0 s after the strike (largest offset 6.1 m)\n"
+            (flight / "mission" / "balloon.log").write_text(text)
+        (flight / "console.log").write_text(
+            "[mission 12:00:01] bridge emitted MISSION after simulated AUX4 pulse\n"
+            + (f"[mission 12:00:09] {console_outcome}\n" if console_outcome else "") + console_extra)
+        with open(flight / "truth.csv", "w", newline="") as f:
+            writer = csv.writer(f)
+            writer.writerow(TRUTH_HEADER)
+            for t, *rest in (samples if samples is not None else straight_pass()):
+                writer.writerow([t, t, *rest[0:6], 1.0, 0.0, 0.0, 0.0, *rest[6:12]])
+        with open(flight / "events.csv", "w", newline="") as f:
+            writer = csv.writer(f)
+            writer.writerow(("t_wall", "mission_state"))
+            for t, state in events:
+                writer.writerow((t, state))
+        (flight / "batch.json").write_text(json.dumps(dict(
+            scenario=scenario.key, timed_out=timed_out, started=batch.time.mktime(
+                (2026, 12, 4, 12, 0, 0, 0, 0, -1)))))
+        return flight
+
+    def test_analyze_flight_collects_the_facts_of_a_clean_hit(self):
+        with tempfile.TemporaryDirectory() as directory:
+            flight = self.make_flight(directory, "acceptance_r1", batch.SCENARIOS["acceptance"])
+            f = batch.analyze_flight(flight, batch.SCENARIOS["acceptance"])
+        self.assertTrue(f["intercept_attempted"] and f["hit"])
+        self.assertEqual((f["outcome"], f["closest_m"], f["rth"], f["error"]), ("hit", 0.58, "returned", None))
+        self.assertEqual((f["ground_launch"], f["launch"]), (1, "ground"))
+        self.assertAlmostEqual(f["boost_end_s"], 0.271)
+        self.assertEqual(f["boost_end_reason"], "latch release")
+        self.assertTrue(f["balloon_struck"])
+        self.assertAlmostEqual(f["balloon_max_offset_m"], 6.1)
+        self.assertFalse(f["balloon_exited"] or f["physics_diverged"] or f["timed_out"])
+        self.assertAlmostEqual(f["pass"]["miss_m"], 0.5, places=4)
+        self.assertIsNone(batch.flight_problem(f))
+
+    def test_launch_verdicts(self):
+        launcher, hover = batch.SCENARIOS["acceptance"], batch.SCENARIOS["hover"]
+        self.assertEqual(batch.launch_verdict(launcher, 1, "latch release"), "ground")
+        self.assertEqual(batch.launch_verdict(launcher, 0, None), "no_verdict")
+        self.assertEqual(batch.launch_verdict(launcher, 1, "timeout"), "boost_timeout")
+        self.assertEqual(batch.launch_verdict(launcher, 1, "fallback speed exit"), "boost_fallback_speed_exit")
+        self.assertEqual(batch.launch_verdict(launcher, 1, None), "boost_unended")
+        self.assertEqual(batch.launch_verdict(launcher, None, None), "unknown")
+        self.assertEqual(batch.launch_verdict(hover, 0, None), "airborne")
+        self.assertEqual(batch.launch_verdict(hover, 1, "latch release"), "unexpected_boost")
+        with tempfile.TemporaryDirectory() as directory:
+            f = batch.analyze_flight(
+                self.make_flight(directory, "hover_r1", hover, ground_launch=0, balloon="none"), hover)
+            self.assertEqual(f["launch"], "airborne")
+            self.assertFalse(f["balloon_struck"])
+            self.assertIsNone(f["balloon_max_offset_m"])
+            g = batch.analyze_flight(
+                self.make_flight(directory, "fast_r1", batch.SCENARIOS["fast"], ground_launch=0,
+                                 boost=None, balloon=None), batch.SCENARIOS["fast"])
+            self.assertEqual((g["launch"], g["ground_launch"], g["balloon_struck"]), ("no_verdict", 0, None))
+
+    def test_handover_must_fly_the_standing_start_laws_at_a_fixed_orbit_phase(self):
+        """A hover handover is judged on the node's from-rest verdict (an old binary, or the switch
+        off, silently flies the former airborne law), and the scenario hands over at one orbit
+        phase so flights are comparable."""
+        hover = batch.SCENARIOS["hover"]
+        opts = SimpleNamespace(config=Path("profile.yaml"), extra=[], host="127.0.0.1", rpc_port=41451)
+        argv = batch.mission_command(hover, 1, "/tmp/b", opts)
+        self.assertEqual(argv[argv.index("--handover-phase") + 1], "0")
+        self.assertEqual(batch.launch_verdict(hover, 0, None, 1), "airborne")
+        self.assertEqual(batch.launch_verdict(hover, 0, None), "airborne")       # no log read: not judged
+        self.assertEqual(batch.launch_verdict(hover, 0, None, 0), "no_standing_start")
+        with tempfile.TemporaryDirectory() as directory:
+            flight = self.make_flight(directory, "hover_r1", hover, ground_launch=0, balloon="none",
+                                      standing_start=0)
+            f = batch.analyze_flight(flight, hover)
+            self.assertEqual((f["launch"], f["standing_start"]), ("no_standing_start", 0))
+            verdict = {c: (ok, d) for c, ok, d in batch.judge(hover, batch.scenario_stats([f]), batch.Criteria())}
+            self.assertEqual(verdict["launch"], (False, "交接没有按静止起步导引 1 架"))
+            self.assertFalse(batch.judge(hover, batch.scenario_stats([f]), batch.Criteria())[0][1])
+            # the phase the mission script handed over at is kept and shown
+            report = {"phases": {"intercept": {"outcome": "hit", "closest_distance_m": 0.7, "duration_s": 8.5},
+                                 "rth": {"outcome": "returned"},
+                                 "hover_handover": {"phase_requested_deg": 0.0, "phase_at_handover_deg": 1.4,
+                                                    "phase_at_mission_deg": 8.3, "bearing_at_mission_deg": -1.2,
+                                                    "hover_s": 9.5}},
+                      "error": None, "passed": True}
+            g = batch.analyze_flight(self.make_flight(directory, "hover_r2", hover, ground_launch=0,
+                                                      balloon="none", report=report), hover)
+            self.assertEqual((g["launch"], g["handover_phase_deg"], g["handover_phase_asked_deg"],
+                              g["handover_bearing_deg"]), ("airborne", 8.3, 0.0, -1.2))
+            meta = dict(scenarios=["hover"], repeats=2, started=1796381000.0, duration_s=100, config="c",
+                        host="h", rpc_port=1, out="/tmp/x", events=True)
+            # a mission that died between the hold and the acknowledgement leaves only the hold's
+            # figures: they are used, and the flight is what it is
+            held = batch.analyze_flight(self.make_flight(directory, "hover_r3", hover, ground_launch=0, balloon="none",
+                                                         report={"phases": {"intercept": {"outcome": "hit", "closest_distance_m": 0.7, "duration_s": 8.5},
+                                                                            "rth": {"outcome": "failed", "error": "no acknowledgement"},
+                                                                            "hover_handover": {"phase_at_handover_deg": -2.0, "bearing_at_trigger_deg": 1.0}},
+                                                                  "error": "no acknowledgement", "passed": False}), hover)
+            self.assertEqual((held["handover_phase_deg"], held["handover_bearing_deg"]), (-2.0, 1.0))
+            text = batch.summarize(meta, [g], batch.Criteria())[1]
+            self.assertIn("MISSION 时刻气球轨道相位 8°(要求 0°)", text)   # at MISSION, not at the end of the hold
+            self.assertIn("悬停交接固定在气球轨道相位 0° 交接", text)
+            self.assertIn("气球偏离机头 -1.2°", text)
+            self.assertNotIn("MISSION 时刻气球轨道相位", batch.summarize(meta, [f], batch.Criteria())[1])
+
+    def test_airborne_takeoff_point_is_checked_against_the_profile(self):
+        with tempfile.TemporaryDirectory() as directory:
+            profile = Path(directory) / "profile.yaml"
+            profile.write_text("launch_x: -255.0\nlaunch_y: -2.0\nlauncher: true\n")
+            hover = batch.SCENARIOS["hover"]
+            flight = self.make_flight(directory, "hover_r1", hover, ground_launch=0, balloon="none")
+            report = {"phases": {"intercept": {"outcome": "hit", "closest_distance_m": 0.7, "duration_s": 8.5},
+                                 "rth": {"outcome": "returned"}}, "error": None, "passed": True,
+                      "origin_ned_m": [-254.9, -2.1, -1.4]}
+            (flight / "mission" / "report.json").write_text(json.dumps(report))
+            f = batch.analyze_flight(flight, hover, profile)
+            self.assertEqual(f["origin"], [-254.9, -2.1, -1.4])
+            self.assertLess(f["takeoff_offset_m"], 0.2)
+            self.assertIsNone(batch.flight_problem(f))
+            report["origin_ned_m"] = [-251.29, -0.14, -1.65]          # placed 4.1 m away by the simulator
+            (flight / "mission" / "report.json").write_text(json.dumps(report))
+            f = batch.analyze_flight(flight, hover, profile)
+            self.assertAlmostEqual(f["takeoff_offset_m"], math.hypot(3.71, 1.86), places=2)
+            self.assertEqual(batch.flight_problem(f), "took off 4.2 m from the configured point (-251.3, -0.1)")
+            self.assertIn("起飞点偏离配置 4.2 m", batch.summarize(
+                dict(scenarios=["hover"], repeats=1, started=0, duration_s=1, config="c", host="h",
+                     rpc_port=1, out="/tmp/x", events=True), [f], batch.Criteria())[1])
+            # a launcher scenario has no configured point, and neither has a profile without one
+            self.assertIsNone(batch.analyze_flight(flight, batch.SCENARIOS["fast"], profile)["takeoff_offset_m"])
+            profile.write_text("launcher: true\n")
+            self.assertIsNone(batch.analyze_flight(flight, hover, profile)["takeoff_offset_m"])
+            self.assertEqual(batch.configured_takeoff(Path(directory) / "none.yaml"), None)
+
+    def test_engagement_that_ended_in_the_tumble_is_counted_as_attempted(self):
+        # The interceptor struck the balloon and tumbled: the mission raised "safety envelope
+        # exceeded" before writing its intercept phase; only its own minimum distance is left.
+        hover = batch.SCENARIOS["hover"]
+        with tempfile.TemporaryDirectory() as directory:
+            flight = self.make_flight(directory, "hover_r3", hover, ground_launch=0, console_outcome=None)
+            (flight / "mission" / "report.json").write_text(json.dumps({
+                "phases": {"rth": {"outcome": "returned"}},
+                "error": "safety envelope exceeded: horiz=93 m height=50 m attitude=(-124.7, -12.7)",
+                "passed": False, "stage_reached": "rth", "min_distance": 1.117,
+                "origin_ned_m": [-255.0, -2.0, -1.43]}))
+            f = batch.analyze_flight(flight, batch.SCENARIOS["hover"], Path(directory) / "none.yaml")
+            self.assertTrue(f["intercept_attempted"])
+            self.assertEqual((f["outcome"], f["hit"], f["closest_m"]), ("envelope_exceeded", False, 1.117))
+            self.assertEqual(batch.flight_label(f), "姿态超出安全包络")
+            self.assertIsNotNone(f["pass"])                      # the truth still has the pass
+            self.assertTrue(batch.flight_problem(f).startswith("safety envelope exceeded"))
+            self.assertIn(f["run"], batch.scenario_stats([f])["problems"])
+            self.assertTrue(judged(batch.SCENARIOS["hover"], [f])["rth"][0])   # the return itself was flown
+            self.assertFalse(judged(batch.SCENARIOS["hover"], [f])["integrity"][0])
+            self.assertEqual(judged(batch.SCENARIOS["hover"], [f])["hit_rate"], (False, "0/1 = 0%(要求 ≥ 100%)"))
+            # no MISSION at all: nothing was attempted, the error is reported
+            (flight / "mission" / "report.json").write_text(json.dumps({
+                "phases": {}, "error": "tracker never locked", "passed": False, "min_distance": None}))
+            f = batch.analyze_flight(flight, batch.SCENARIOS["hover"], Path(directory) / "none.yaml")
+            self.assertFalse(f["intercept_attempted"])
+            self.assertIsNone(f["outcome"])
+            self.assertIsNone(f["hit"])
+            self.assertEqual(batch.flight_problem(f), "tracker never locked")
+
+    def test_analyze_flight_survives_missing_artifacts(self):
+        with tempfile.TemporaryDirectory() as directory:
+            flight = Path(directory) / "user_r1"
+            flight.mkdir()
+            (flight / "console.log").write_text("[mission 12:00:05] FAIL: tracker never locked\n")
+            f = batch.analyze_flight(flight, batch.SCENARIOS["user"])
+        self.assertFalse(f["intercept_attempted"] or f["hit"])
+        self.assertTrue(f["missing_report"])
+        self.assertIsNone(f["ground_launch"])
+        self.assertEqual(f["launch"], "not_flown")                # nothing was flown: no verdict
+        self.assertIsNone(f["pass"])
+        self.assertIsNone(f["physics_diverged"])
+        self.assertTrue(batch.flight_problem(f))
+
+    def test_analyze_flight_flags_a_diverged_simulator_and_a_dead_balloon(self):
+        rows = straight_pass() + [(110.0, 0.0, 0.0, -50.0, 1.0e7, -2.0e6, 3.0e6, 0.0, 0.0, -50.5, 0.0, 0.0, 0.0)]
+        self.assertTrue(batch.physics_diverged(rows))
+        self.assertFalse(batch.physics_diverged(straight_pass()))
+        self.assertTrue(batch.physics_diverged([(1.0, float("nan")) + (0.0,) * 11]))
+        with tempfile.TemporaryDirectory() as directory:
+            flight = self.make_flight(directory, "user_r1", batch.SCENARIOS["user"], samples=rows, rth="failed",
+                                      error="Retry connection over the limit",
+                                      console_extra="[mission 12:00:40] balloon script has exited (code 1); no longer supervised during rth\n")
+            f = batch.analyze_flight(flight, batch.SCENARIOS["user"])
+        self.assertTrue(f["physics_diverged"] and f["balloon_exited"])
+        self.assertEqual(f["rth"], "failed")
+        self.assertEqual(batch.flight_problem(f), "simulator physics diverged")
+
+    def test_judge_passes_a_clean_scenario_and_names_what_fails(self):
+        acceptance = batch.SCENARIOS["acceptance"]
+        flights = [dict(intercept_attempted=True, hit=True, outcome="hit", closest_m=0.55, duration_s=7.3,
+                        rth="returned", rth_error=None, error=None, mission_passed=True, timed_out=False,
+                        missing_report=False, ground_launch=1, boost_end_s=0.27, boost_end_reason="latch release",
+                        balloon_struck=False, balloon_max_offset_m=None, balloon_exited=False, leftovers=[],
+                        launch="ground", truth_samples=900, takeoff_offset_m=None,
+                        **{"pass": dict(strike=True, closest_m=0.55, miss_m=0.1 + 0.1 * i,
+                                        up_m=-0.02, cross_m=0.03, t_closest=1.0)},
+                        physics_diverged=False, run=f"acceptance_r{i + 1}", scenario="acceptance")
+                   for i in range(3)]
+        verdicts = judged(acceptance, flights)
+        self.assertEqual({k: v[0] for k, v in verdicts.items()},
+                         {"launch": True, "hit_rate": True, "miss": True, "rth": True})
+        self.assertEqual(verdicts["launch"], (True, "地面发射(有效) 3 架"))
+        self.assertIn("3/3 = 100%", verdicts["hit_rate"][1])
+
+        void = dict(flights[0], ground_launch=0, boost_end_reason=None, boost_end_s=None, launch="no_verdict")
+        verdicts = judged(acceptance, [flights[1], void])
+        self.assertEqual(verdicts["launch"], (False, "地面发射(有效) 1 架, 没有地面发射判定(无助推) 1 架"))
+        self.assertTrue(verdicts["hit_rate"][0])                 # the void flight still hit
+
+        loose = dict(flights[0], **{"pass": dict(flights[0]["pass"], miss_m=1.4)})
+        verdicts = judged(acceptance, [loose, flights[1]])
+        self.assertFalse(verdicts["miss"][0])
+        self.assertTrue(verdicts["miss"][1].startswith("撞前脱靶中位 0.80 m、最大 1.40 m"))
+
+        lost = dict(flights[0], hit=False, outcome="opening_range", **{"pass": None})
+        verdicts = judged(acceptance, [lost, flights[1]])
+        self.assertFalse(verdicts["hit_rate"][0])
+        self.assertEqual(verdicts["hit_rate"][1], "1/2 = 50%(要求 ≥ 100%)")
+        self.assertTrue(judged(acceptance, [lost, flights[1]], batch.Criteria(min_hit_rate=0.5))["hit_rate"][0])
+
+        failed = dict(flights[0], rth="failed", rth_error="disarmed before home landing", error="disarmed before home landing")
+        verdicts = judged(acceptance, [failed])
+        self.assertEqual({k: v[0] for k, v in verdicts.items() if k in ("rth", "integrity")},
+                         {"rth": False, "integrity": False})
+
+        nothing = judged(acceptance, [])
+        self.assertEqual(nothing["flights"][0], None)
+
+        hover = batch.SCENARIOS["hover"]
+        handed = dict(flights[0], scenario="hover", ground_launch=0, launch="airborne", boost_end_s=None, boost_end_reason=None)
+        verdicts = judged(hover, [handed])
+        self.assertEqual(verdicts["launch"], (True, "静止起步交接 1 架"))
+        verdicts = judged(hover, [dict(handed, launch="unexpected_boost")])
+        self.assertEqual(verdicts["launch"], (False, "出现了助推 1 架"))
+        # a flight that stopped before MISSION is not judged on its launch phase, and must not
+        # pass the airborne handover by merely lacking a ground launch
+        idle = {**flights[0], "scenario": "hover", "run": "hover_r2", "intercept_attempted": False, "hit": None,
+                "outcome": None, "closest_m": None, "pass": None, "ground_launch": 0, "boost_end_s": None,
+                "boost_end_reason": None, "launch": "not_flown", "error": "tracker never locked"}
+        self.assertEqual(batch.flight_problem(dict(idle, error=None)), "no intercept phase")   # still a problem
+        verdicts = judged(hover, [idle])
+        self.assertEqual(verdicts["launch"], (None, "没有进入拦截的架次,无法判断发射段"))
+        self.assertEqual(verdicts["hit_rate"], (None, "没有进入拦截"))
+        self.assertEqual(batch.flight_label(idle), "没有拦截")
+        # with a flight that did engage, the launch phase is judged on that one only
+        verdicts = judged(hover, [handed, idle])
+        self.assertEqual(verdicts["launch"], (True, "静止起步交接 1 架"))
+        self.assertEqual(verdicts["hit_rate"], (True, "1/1 = 100%(要求 ≥ 100%)"))   # over engaged flights only
+        self.assertEqual(verdicts["integrity"][0], False)                           # the idle flight is a problem
+
+    def test_degraded_landing_is_not_a_return_home(self):
+        def flight(rth):
+            return dict(scenario="fast", run="fast_r1", intercept_attempted=True, hit=True, outcome="hit",
+                        closest_m=0.6, duration_s=7.3, rth=rth, rth_error=None, error=None, failure=None,
+                        rth_inhibited=False, mission_passed=False, timed_out=False, missing_report=False,
+                        ground_launch=1, boost_end_s=0.27, boost_end_reason="latch release",
+                        balloon_struck=False, balloon_max_offset_m=None, balloon_exited=False, leftovers=[],
+                        launch="ground", truth_samples=900, origin=None, takeoff_offset_m=None,
+                        physics_diverged=False,
+                        **{"pass": dict(strike=True, closest_m=0.6, miss_m=0.2, up_m=0.0, cross_m=0.0, t_closest=1.0)})
+        landed_elsewhere = dict(flight("degraded-landed"), error="RTH controller lost")
+        verdicts = judged(batch.SCENARIOS["fast"], [flight("returned"), landed_elsewhere])
+        self.assertEqual(verdicts["rth"], (False, "1/2 返回"))
+        self.assertIn("fast_r1", batch.scenario_stats([landed_elsewhere])["problems"])
+        self.assertEqual(batch.RTH_LABELS["degraded-landed"], "降级降落(未返航)")
+        # a craft that never left the pad is no return attempt at all
+        self.assertEqual(batch.scenario_stats([dict(flight("not-launched-home"), intercept_attempted=False,
+                                                    hit=None, launch="not_flown")])["rth_attempted"], 0)
+
+    def test_scenario_without_flights_and_timeout_without_report(self):
+        base = dict(scenario="hover", run="hover_r1", intercept_attempted=True, hit=True, outcome="hit",
+                    closest_m=0.6, duration_s=8.4, rth="returned", rth_error=None, error=None, failure=None,
+                    rth_inhibited=False, mission_passed=True, timed_out=False, missing_report=False,
+                    ground_launch=0, boost_end_s=None, boost_end_reason=None, balloon_struck=False,
+                    balloon_max_offset_m=None, balloon_exited=False, leftovers=[], launch="airborne",
+                    truth_samples=900, origin=None, takeoff_offset_m=None, physics_diverged=False,
+                    **{"pass": dict(strike=True, closest_m=0.6, miss_m=0.2, up_m=0.0, cross_m=0.0, t_closest=1.0)})
+        meta = dict(scenarios=["hover", "fast", "latch"], repeats=1, started=1796381000.0, duration_s=100,
+                    config="c", host="h", rpc_port=1, out="/tmp/x", events=True)
+        results, text = batch.summarize(meta, [base], batch.Criteria())       # two scenarios: nothing flown
+        self.assertEqual(batch.exit_code(results), 2)
+        self.assertIn("无法判定(缺少数据):快速无锁(架次: 没有飞);卡扣(架次: 没有飞)", text)
+        self.assertFalse(results["complete"])
+        # a mission killed at --timeout writes no report: the summary must say "timed out"
+        with tempfile.TemporaryDirectory() as directory:
+            flight_dir = Path(directory) / "hover_r1"
+            flight_dir.mkdir()
+            (flight_dir / "console.log").write_text("[mission 12:00:30] RTH t+ 40.1s home 12.0 m\n")
+            (flight_dir / "batch.json").write_text(json.dumps(dict(timed_out=True, started=0.0)))
+            f = batch.analyze_flight(flight_dir, batch.SCENARIOS["hover"], Path(directory) / "none.yaml")
+            self.assertEqual(batch.flight_problem(f), "mission script timed out")
+        # no report, but the console has the outcome: it counts
+            (flight_dir / "batch.json").write_text(json.dumps(dict(timed_out=False, started=0.0)))
+            (flight_dir / "console.log").write_text(
+                "[mission 12:00:01] bridge emitted MISSION after simulated AUX4 pulse\n"
+                "[mission 12:00:09] missed pass: range reopened to 9.8 m from 1.13 m (visual nan m); ending engagement\n")
+            f = batch.analyze_flight(flight_dir, batch.SCENARIOS["hover"], Path(directory) / "none.yaml")
+            self.assertEqual((f["outcome"], f["hit"], f["closest_m"]), ("opening_range", False, 1.13))
+            self.assertEqual(f["launch"], "unknown")               # no interceptor.log: no launch verdict
+
+    def test_summary_names_passed_and_failed_scenarios_with_their_numbers(self):
+        def flight(scenario, **overrides):
+            base = dict(scenario=scenario, run=f"{scenario}_r1", intercept_attempted=True, hit=True, outcome="hit",
+                        closest_m=0.6, duration_s=7.3, rth="returned", rth_error=None, error=None, mission_passed=True,
+                        timed_out=False, missing_report=False, ground_launch=1, boost_end_s=0.27,
+                        boost_end_reason="latch release", balloon_struck=False, balloon_max_offset_m=None,
+                        balloon_exited=False, leftovers=[], launch="ground", truth_samples=900, physics_diverged=False, takeoff_offset_m=None,
+                        **{"pass": dict(strike=True, closest_m=0.6, miss_m=0.12, up_m=-0.03, cross_m=0.02,
+                                        t_closest=1.0)})
+            base.update(overrides)
+            return base
+        flights = [flight("acceptance"), flight("latch"), flight("fast"), flight("user"),
+                   flight("hover", ground_launch=0, launch="airborne", boost_end_s=None, boost_end_reason=None),
+                   flight("user", run="user_r2", hit=False, outcome="opening_range", closest_m=1.3,
+                          **{"pass": dict(strike=False, closest_m=1.3, miss_m=1.25, up_m=-0.4, cross_m=1.1,
+                                          t_closest=1.0)})]
+        meta = dict(scenarios=["acceptance", "latch", "fast", "user", "hover"], repeats=1,
+                    started=batch.time.mktime((2026, 12, 4, 18, 30, 0, 0, 0, -1)),
+                    duration_s=95, config="profile.yaml", host="127.0.0.1", rpc_port=41451, out="/tmp/b", events=True)
+        results, text = batch.summarize(meta, flights, batch.Criteria())
+        self.assertEqual(batch.exit_code(results), 1)
+        self.assertTrue(results["scenarios"]["acceptance"]["passed"])
+        self.assertFalse(results["scenarios"]["user"]["passed"])
+        failed = {v["criterion"] for v in results["scenarios"]["user"]["verdicts"] if v["ok"] is False}
+        self.assertEqual(failed, {"hit_rate", "miss"})
+        self.assertEqual(batch.problem_label("took off 4.2 m from the configured point (-251.3, -0.1)"),
+                         "起飞点偏离配置(4.2 m from the configured point (-251.3, -0.1)")
+        self.assertEqual(batch.problem_label("safety envelope exceeded: horiz=93 m"),
+                         "任务报错(safety envelope exceeded: horiz=93 m)")
+        self.assertEqual(batch.problem_label("balloon script exited"), "气球脚本退出")
+        for expected in ("# 拦截场景自动测试(2026-12-04 18:30)", "1 个场景未通过:**用户场景**(命中率: 1/2 = 50%(要求 ≥ 100%),撞前脱靶:",
+                         "通过:验收(", "悬停交接", "| 用户场景 `user` | 2 | 1/2 | 0.69 / 1.25 m |",
+                         "| user_r2 | 脱靶(距离重新拉开) | 1.30 m | 1.25 m |", "没有不能算作正常完成的架次。"):
+            self.assertIn(expected, text)
+        self.assertNotIn("None", text)
+
+    def test_summary_of_an_uneventful_batch_says_so_and_handles_missing_data(self):
+        flights = [dict(scenario="fast", run="fast_r1", intercept_attempted=True, hit=True, outcome="hit",
+                        closest_m=0.6, duration_s=None, rth="returned", rth_error=None, error=None, mission_passed=True,
+                        timed_out=False, missing_report=False, ground_launch=1, boost_end_s=0.27,
+                        boost_end_reason="latch release", balloon_struck=True, balloon_max_offset_m=2.9,
+                        balloon_exited=False, leftovers=[], launch="ground", truth_samples=0,
+                        physics_diverged=None, **{"pass": None})]
+        meta = dict(scenarios=["fast"], repeats=1, started=batch.time.mktime((2026, 12, 4, 18, 0, 0, 0, 0, -1)),
+                    duration_s=140, config="c", host="h", rpc_port=1, out="/tmp/x", events=False)
+        results, text = batch.summarize(meta, flights, batch.Criteria())
+        self.assertEqual(batch.exit_code(results), 2)             # the miss could not be judged
+        for expected in ("无法判定", "没有可用的真值", "没有不能算作正常完成的架次", "气球被撞离轨道 2.9 m", "2026-12-04 18:00"):
+            self.assertIn(expected, text)
+
+    def test_truth_and_event_readers_tolerate_broken_files(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "truth.csv"
+            self.assertEqual(batch.read_truth(path), [])
+            path.write_text("a,b\n1,2\n" + "1," + ",".join(["0"] * 17) + "\nnot,numbers\n")
+            self.assertEqual(len(batch.read_truth(path)), 1)
+            self.assertEqual(batch.read_mission_events(Path(directory) / "none.csv"), [])
+            path = Path(directory) / "events.csv"
+            path.write_text("t_wall,mission_state\n10,0\n10.5,1\nx,y\n")
+            self.assertEqual(batch.read_mission_events(path), [(10.0, False), (10.5, True)])
+
+    def test_mission_processes_are_recognised_by_what_they_are_not_by_mention(self):
+        child = batch.mission_child
+        self.assertEqual(child(["/usr/bin/python3", "/x/src/test/sitl/airsim_intercept_mission.py", "--config", "p"]),
+                         "airsim_intercept_mission.py")
+        self.assertEqual(child(["python3", "/x/airsim_balloon_target.py", "--host", "127.0.0.1"]), "airsim_balloon_target.py")
+        self.assertEqual(child(["/x/obj/main/betaflight_SITL.elf"]), "betaflight_SITL.elf")
+        self.assertEqual(child(["/opt/ros/jazzy/bin/ros2", "launch", "apm_bridge", "sitl.launch.py"]), "ros2 launch apm_bridge")
+        self.assertEqual(child(["/usr/bin/python3", "/opt/ros/jazzy/bin/ros2", "launch", "drone_interceptor",
+                                "launch_relative_imm_ukf.py"]), "ros2 launch drone_interceptor")
+        self.assertEqual(child(["/ws/install/apm_bridge/lib/apm_bridge/custom_link_bridge_node", "--ros-args", "-r",
+                                "__node:=custom_link_bridge"]), "custom_link_bridge_node")
+        self.assertEqual(child(["/ws/install/airsim_tracker/lib/airsim_tracker/airsim_tracker_node"]), "airsim_tracker_node")
+        self.assertEqual(child(["/ws/install/drone_interceptor/lib/drone_interceptor/interceptor_node_relative_imm_ukf"]),
+                         "interceptor_node_relative_imm_ukf")
+        # anything that merely mentions these names is not a mission process
+        for argv in (["/bin/bash", "-c", "ps -eo cmd | grep -E 'apm_bridge|betaflight_SITL'"],
+                     ["claude", "--add-dir=/ws/src/apm_bridge", "--add-dir=/ws/src/drone_interceptor"],
+                     ["vim", "src/test/sitl/airsim_intercept_mission.py"],
+                     ["/usr/bin/python3", "-c", "print('betaflight_SITL.elf')"],
+                     ["/usr/bin/python3", "/opt/ros/jazzy/bin/ros2", "topic", "list"],
+                     ["/opt/ros/jazzy/bin/ros2", "launch", "some_other_pkg", "x.launch.py"],
+                     ["/opt/ros/jazzy/bin/ros2", "launch", "apm_bridge_extra", "x.launch.py"],
+                     ["/usr/bin/python3", "/x/airsim_intercept_mission_unittest.py"],
+                     ["/x/betaflight_SITL.elf.bak"], [], ["ros2"], ["/ws/custom_link_bridge_node_helper"],
+                     ["/usr/bin/python3", "/x/tools/airsim_balloon_target.py.bak"],
+                     ["python3", "/tmp/airsim_intercept_mission.py_backup"]):
+            self.assertIsNone(child(argv), argv)
+        self.assertTrue(batch.running(batch.os.getpid()))
+        self.assertFalse(batch.running(2 ** 22 + 7))            # beyond pid_max: cannot exist
+        self.assertEqual([name for pid, name in batch.mission_processes() if pid == batch.os.getpid()], [])
+        self.assertIsInstance(batch.process_argv(batch.os.getpid()), list)
+        self.assertEqual(batch.mission_processes(since=time.time() + 3600), [])   # nothing started in the future
+        # a child that has exited but is not reaped yet is not running
+        child = subprocess.Popen([sys.executable, "-c", "pass"])
+        deadline = time.monotonic() + 5
+        while batch.running(child.pid) and time.monotonic() < deadline:
+            time.sleep(0.02)
+        self.assertFalse(batch.running(child.pid))
+        child.wait()
+
+    def fake_airsim(self, fail=False, distinct=False):
+        """A stand-in for the cosysairsim module: scripted RPC answers, no simulator. With
+        `distinct`, the craft and the target answer different numbers."""
+        state = {"confirm": 0, "rpc": 0}
+
+        class Vector:
+            def __init__(self):
+                self.x_val = self.y_val = self.z_val = self.w_val = 1.0
+
+        class Object:
+            def __init__(self):
+                self.linear_velocity = self.orientation = self.position = Vector()
+
+        class MultirotorClient:
+            def __init__(self, ip=None, port=41451, timeout_value=5):
+                self.timeout_value = timeout_value
+
+            def confirmConnection(self):
+                state["confirm"] += 1
+
+            def getMultirotorState(self, vehicle_name=None):
+                state["rpc"] += 1
+                return Object()
+
+            def simGetGroundTruthKinematics(self, vehicle_name=None):
+                state["rpc"] += 1
+                if fail:
+                    raise RuntimeError("Request timed out")
+                state_value = Object()
+                if distinct:
+                    value = 2.0 if vehicle_name == "Copter" else 9.0
+                    state_value.linear_velocity.x_val = state_value.linear_velocity.y_val = state_value.linear_velocity.z_val = value
+                return state_value
+
+            def simGetObjectPose(self, name):
+                state["rpc"] += 1
+                pose = Object()
+                if distinct:
+                    value = 1.0 if name == "Copter" else 7.0
+                    pose.position.x_val = pose.position.y_val = pose.position.z_val = value
+                return pose
+
+        module = types.ModuleType("cosysairsim")
+        module.MultirotorClient, module.state = MultirotorClient, state
+        return module
+
+    def test_truth_recorder_writes_samples_from_the_thread_that_made_the_client(self):
+        with tempfile.TemporaryDirectory() as directory, patch.dict(sys.modules, {"cosysairsim": self.fake_airsim()}):
+            path = Path(directory) / "truth.csv"
+            recorder = batch.TruthRecorder(path, "127.0.0.1", 41451, hz=200.0)
+            recorder.start(timeout=5.0)                        # returns once the first sample is there
+            self.assertGreaterEqual(recorder.samples, 1)
+            time.sleep(0.1)
+            recorder.stop()
+            self.assertFalse(recorder.thread.is_alive())
+            rows = batch.read_truth(path)
+            self.assertEqual(len(rows), recorder.samples)
+            self.assertEqual(len(rows[0]), 13)                 # t + craft + target, as read_truth() returns them
+            self.assertEqual(rows[0][1:4], (1.0, 1.0, 1.0))
+            # a simulator that does not answer: start() gives up within its timeout and says so
+            with patch.dict(sys.modules, {"cosysairsim": self.fake_airsim(fail=True)}):
+                silent = batch.TruthRecorder(Path(directory) / "silent.csv", "127.0.0.1", 41451, hz=200.0)
+                began = time.monotonic()
+                with self.assertRaisesRegex(RuntimeError, "no ground truth from 127.0.0.1:41451"):
+                    silent.start(timeout=0.4)
+                self.assertLess(time.monotonic() - began, 3.0)
+                self.assertFalse(silent.thread.is_alive() and not silent.stop_event.is_set())
+
+    def test_reachability_check_is_bounded_and_never_waits_for_ever(self):
+        fake = self.fake_airsim()
+        with patch.dict(sys.modules, {"cosysairsim": fake}):
+            self.assertTrue(batch.simulator_reachable("127.0.0.1", 41451))
+        self.assertEqual(fake.state, {"confirm": 0, "rpc": 1})   # one RPC, no confirmConnection()
+
+    def test_mission_state_watcher_records_transitions_only(self):
+        watcher = batch.MissionStateWatcher.__new__(batch.MissionStateWatcher)   # no ROS needed
+        watcher.lock, watcher.sink = threading.Lock(), None
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "events.csv"
+            watcher._on_state(SimpleNamespace(data=True))       # between flights: ignored
+            self.assertEqual(batch.read_mission_events(path), [])
+            watcher.begin(path)
+            for data in (False, True, True, False, False):
+                watcher._on_state(SimpleNamespace(data=data))
+            watcher.end()
+            watcher._on_state(SimpleNamespace(data=True))       # after end(): ignored
+            self.assertEqual([state for _, state in batch.read_mission_events(path)], [False, True, False])
+
+    def test_flight_whose_mission_never_started_stays_in_the_summary(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            flight = root / "hover_r2"
+            flight.mkdir()
+            (flight / "batch.json").write_text(json.dumps(dict(
+                scenario="hover", returncode=None, timed_out=False, started=1796381000.0,
+                failure="RuntimeError: truth recorder: no ground truth from 127.0.0.1:41451", truth_samples=0)))
+            (flight / "truth.csv").write_text(",".join(batch.TRUTH_COLUMNS) + "\n")
+            flights = batch.collect_flights(root, ["hover"], Path(directory) / "none.yaml")
+            self.assertEqual([f["run"] for f in flights], ["hover_r2"])
+            f = flights[0]
+            self.assertFalse(f["intercept_attempted"])
+            self.assertEqual(batch.flight_problem(f),
+                             "mission could not be started (RuntimeError: truth recorder: no ground truth "
+                             "from 127.0.0.1:41451)")
+            verdicts = judged(batch.SCENARIOS["hover"], flights)
+            self.assertEqual(verdicts["integrity"], (False, "有不能算作正常完成的架次: hover_r2"))
+            self.assertEqual(verdicts["hit_rate"][0], None)
+            results, text = batch.summarize(
+                dict(scenarios=["hover"], repeats=2, started=1796381000.0, duration_s=30, config="c", host="h",
+                     rpc_port=1, out=directory, events=False), flights, batch.Criteria())
+            self.assertFalse(results["complete"])
+            self.assertEqual(batch.exit_code(results), 2)
+            self.assertIn("| hover_r2 | 没有拦截 |", text)
+            self.assertIn("任务脚本没能启动(RuntimeError: truth recorder", text)
+            self.assertIn("**有 1 架没能起飞**(hover_r2)", text)
+            # ... and an unflown flight makes the batch incomplete even next to a clean one
+            good = dict(scenario="hover", run="hover_r1", intercept_attempted=True, hit=True, outcome="hit",
+                        closest_m=0.6, duration_s=8.4, rth="returned", rth_error=None, error=None, failure=None,
+                        rth_inhibited=False, mission_passed=True, timed_out=False, missing_report=False,
+                        ground_launch=0, boost_end_s=None, boost_end_reason=None, balloon_struck=False,
+                        balloon_max_offset_m=None, balloon_exited=False, leftovers=[], launch="airborne",
+                        truth_samples=900, origin=None, takeoff_offset_m=None, physics_diverged=False,
+                        **{"pass": dict(strike=True, closest_m=0.6, miss_m=0.2, up_m=0.0, cross_m=0.0, t_closest=1.0)})
+            results, text = batch.summarize(
+                dict(scenarios=["hover"], repeats=2, started=1796381000.0, duration_s=100, config="c", host="h",
+                     rpc_port=1, out=directory, events=True), [good, f], batch.Criteria())
+            self.assertFalse(results["complete"])
+            self.assertEqual(batch.exit_code(results), 2)             # not 1: the batch is incomplete
+            self.assertEqual(results["scenarios"]["hover"]["stats"]["launch"], {"airborne": 1, "not_flown": 1})
+            # a batch that flew everything it was asked for is complete even when a flight failed
+            clean = dict(scenario="hover", run="hover_r1", intercept_attempted=True, hit=False, outcome="lost",
+                         closest_m=70.0, duration_s=5.4, rth="returned", rth_error=None, error=None, failure=None,
+                         rth_inhibited=False, mission_passed=False, timed_out=False, missing_report=False,
+                         ground_launch=0, boost_end_s=None, boost_end_reason=None, balloon_struck=False,
+                         balloon_max_offset_m=None, balloon_exited=False, leftovers=[], launch="airborne",
+                         truth_samples=900, origin=None, takeoff_offset_m=None, physics_diverged=False,
+                         **{"pass": None})
+            results, text = batch.summarize(
+                dict(scenarios=["hover"], repeats=1, started=1796381000.0, duration_s=100, config="c", host="h",
+                     rpc_port=1, out=directory, events=True), [clean], batch.Criteria())
+            self.assertTrue(results["complete"])
+            self.assertEqual(batch.exit_code(results), 2)             # no truth: the miss cannot be judged
+            self.assertNotIn("没能起飞", text)
+            self.assertNotIn("没有飞完", text)
+            # fewer flights than asked for, or an interrupted batch: incomplete
+            results, _ = batch.summarize(
+                dict(scenarios=["hover"], repeats=2, started=1796381000.0, duration_s=100, config="c", host="h",
+                     rpc_port=1, out=directory, events=True), [clean], batch.Criteria())
+            self.assertFalse(results["complete"])
+            self.assertIn("**本批没有飞完**:计划 2 架,记录到 1 架", batch.render_summary(
+                results["meta"], [clean], {k: v["stats"] for k, v in results["scenarios"].items()},
+                {k: [(v["criterion"], v["ok"], v["detail"]) for v in v_["verdicts"]] for k, v_ in results["scenarios"].items()},
+                batch.Criteria()))
+
+
+    def test_return_not_flown_is_a_problem_not_a_missing_verdict(self):
+        stopped = dict(scenario="fast", run="fast_r1", intercept_attempted=True, hit=True, outcome="hit",
+                       closest_m=0.6, duration_s=7.3, rth=None, rth_error=None, error="non-target collision",
+                       failure=None, rth_inhibited=True, mission_passed=False, timed_out=False, missing_report=False,
+                       ground_launch=1, boost_end_s=0.27, boost_end_reason="latch release", balloon_struck=False,
+                       balloon_max_offset_m=None, balloon_exited=False, leftovers=[], launch="ground",
+                       truth_samples=900, origin=None, takeoff_offset_m=None, physics_diverged=False,
+                       **{"pass": dict(strike=False, closest_m=0.6, miss_m=0.3, up_m=0.0, cross_m=0.0, t_closest=1.0)})
+        self.assertEqual(batch.flight_problem(stopped), "non-target collision")   # the mission's own words first
+        self.assertEqual(batch.flight_problem(dict(stopped, error=None)),
+                         "return not flown (collision emergency stop)")
+        self.assertEqual(batch.flight_problem(dict(stopped, error=None, rth_inhibited=False)),
+                         "return not flown (no return outcome)")
+        verdicts = judged(batch.SCENARIOS["fast"], [stopped])
+        self.assertNotIn("rth", verdicts)                      # nothing to judge: the problem already fails it
+        self.assertEqual(verdicts["integrity"][0], False)
+        self.assertEqual(batch.problem_label("return not flown (collision emergency stop)"),
+                         "没有执行返航(collision emergency stop)")
+
+    def test_analyze_uses_the_profile_the_batch_was_flown_with(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "batch"
+            profile = Path(directory) / "custom.yaml"
+            profile.write_text("launch_x: 10.0\nlaunch_y: 20.0\n")
+            self.make_flight(str(root), "hover_r1", batch.SCENARIOS["hover"], ground_launch=0, balloon="none")
+            (root / "hover_r1" / "mission" / "report.json").write_text(json.dumps({
+                "phases": {"intercept": {"outcome": "hit", "closest_distance_m": 0.7, "duration_s": 8.5},
+                           "rth": {"outcome": "returned"}}, "error": None, "passed": True,
+                "origin_ned_m": [10.0, 20.1, -1.4]}))
+            (root / "batch_state.json").write_text(json.dumps(dict(
+                scenarios=["hover"], repeats=1, started=1796381000.0, duration_s=100.0, config=str(profile),
+                host="127.0.0.1", rpc_port=41451)))
+            import contextlib, io
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                code = batch.main(["--analyze", str(root)])
+            results = json.loads((root / "results.json").read_text())
+            self.assertEqual(code, 0)
+            self.assertLess(results["flights"][0]["takeoff_offset_m"], 0.2)      # not the CLI default profile
+            self.assertIn(str(profile), out.getvalue())
+            # without a state file the summary still renders
+            (root / "batch_state.json").unlink()
+            with contextlib.redirect_stdout(io.StringIO()):
+                batch.main(["--analyze", str(root)])
+            self.assertIn("时间未记录", (root / "summary.md").read_text())
+
+    def test_a_real_process_with_a_mission_script_name_is_found_stopped_and_time_filtered(self):
+        with tempfile.TemporaryDirectory() as directory:
+            script = Path(directory) / "airsim_balloon_target.py"
+            script.write_text("import time\nwhile True:\n    time.sleep(0.2)\n")
+            before = {pid for pid, _ in batch.mission_processes()}   # anything already running
+            child = subprocess.Popen([sys.executable, str(script)])
+            try:
+                deadline = time.monotonic() + 5
+                while time.monotonic() < deadline and not any(pid == child.pid for pid, _ in batch.mission_processes()):
+                    time.sleep(0.02)
+                self.assertIn(child.pid, [pid for pid, _ in batch.mission_processes()])
+                self.assertEqual([name for pid, name in batch.mission_processes() if pid == child.pid],
+                                 ["airsim_balloon_target.py"])
+                self.assertEqual(batch.mission_processes(since=child_start_time(child)), [(child.pid, "airsim_balloon_target.py")])
+                self.assertEqual(batch.mission_processes(since=time.time() + 60), [])
+                self.assertEqual({pid for pid, _ in batch.mission_processes_running()} - before, {child.pid})
+                began = time.monotonic()
+                batch.terminate([child.pid])
+                child.wait(timeout=5)
+                self.assertLess(time.monotonic() - began, 3.0)    # SIGINT was enough: no grace periods burnt
+                self.assertFalse(batch.running(child.pid))
+            finally:
+                if child.poll() is None:
+                    child.kill()
+                    child.wait()
+
+    def test_fly_runs_the_mission_as_asked_and_leaves_nothing_behind(self):
+        # fly() scans the process table and stops what it finds (its own leftovers): hermetic too
+        self.missions_alive_guard()
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "airsim_balloon_target.py").write_text("import time\nwhile True:\n    time.sleep(0.2)\n")
+            # The stand-in mission: with --orphan it starts a child that outlives it, with --slow it
+            # runs for half a minute; it writes down how it was started.
+            (root / "airsim_intercept_mission.py").write_text(textwrap.dedent("""
+                import os, subprocess, sys, time
+                if "--orphan" in sys.argv:
+                    subprocess.Popen([sys.executable, os.path.join(os.path.dirname(__file__), "airsim_balloon_target.py")])
+                if "--slow" in sys.argv:
+                    time.sleep(30)
+                print("DOMAIN", os.environ.get("ROS_DOMAIN_ID"), "SITL_X", os.environ.get("SITL_X"))
+                print("ARGS", sys.argv[1:])
+            """))
+            (root / "profile.yaml").write_text("launcher: true\n")
+            opts = SimpleNamespace(config=root / "profile.yaml", host="10.0.0.9", rpc_port=41499, extra=["--orphan"],
+                                   ros_domain=79, env={"SITL_X": "1"}, truth_hz=100.0, timeout=20.0)
+            fake = self.fake_airsim(distinct=True)
+            with self.hermetic_processes(root):
+                before = {pid for pid, _ in batch.mission_processes()}
+                try:
+                    with patch.object(batch, "MISSION", root / "airsim_intercept_mission.py"), \
+                            patch.dict(sys.modules, {"cosysairsim": fake}), \
+                            contextlib.redirect_stdout(io.StringIO()):
+                        flight_dir, state = batch.fly(batch.SCENARIOS["hover"], 1, root / "out", opts, None)
+                finally:                  # whatever a regression leaves behind is not left to the next test
+                    batch.terminate([pid for pid, _ in batch.mission_processes() if pid not in before])
+                console = (flight_dir / "console.log").read_text()
+                self.assertIn("DOMAIN 79 SITL_X 1", console)             # the mission's environment
+                self.assertNotIn("SITL_X", str(batch.os.environ))        # not the batch's own
+                for token in ("--host", "10.0.0.9", "--rpc-port", "41499", "--config", str(root / "profile.yaml"),
+                              "--no-launcher", "--workdir", str(flight_dir / "mission"), "--orphan"):
+                    self.assertIn(token, console)
+                self.assertEqual((state["returncode"], state["timed_out"]), (0, False))
+                recorded = json.loads((flight_dir / "batch.json").read_text())
+                # the orphan the stand-in left behind was found and stopped
+                self.assertEqual([left["name"] for left in recorded["leftovers"]], ["airsim_balloon_target.py"])
+                self.assertEqual({pid for pid, _ in batch.mission_processes()} - before, set())   # nothing left of this flight
+            rows = batch.read_truth(flight_dir / "truth.csv")
+            self.assertGreater(len(rows), 3)
+            self.assertEqual(rows[0][1:4], (1.0, 1.0, 1.0))             # craft position ...
+            self.assertEqual(rows[0][4:7], (2.0, 2.0, 2.0))             # ... craft velocity ...
+            self.assertEqual(rows[0][7:10], (7.0, 7.0, 7.0))            # ... target position ...
+            self.assertEqual(rows[0][10:13], (9.0, 9.0, 9.0))           # ... target velocity, all in world NED
+            # a mission that runs over --timeout is stopped and said so
+            opts.extra, opts.timeout = ["--slow"], 1.0
+            began = time.monotonic()
+            with self.hermetic_processes(root):
+                try:
+                    with patch.object(batch, "MISSION", root / "airsim_intercept_mission.py"), \
+                            patch.dict(sys.modules, {"cosysairsim": fake}), \
+                            contextlib.redirect_stdout(io.StringIO()):
+                        slow_dir, state = batch.fly(batch.SCENARIOS["hover"], 2, root / "out", opts, None)
+                finally:
+                    batch.terminate([pid for pid, _ in batch.mission_processes() if pid not in before])
+            self.assertLess(time.monotonic() - began, 8.0)
+            self.assertEqual((state["returncode"], state["timed_out"]), (None, True))
+            self.assertEqual(batch.flight_problem(batch.analyze_flight(slow_dir, batch.SCENARIOS["hover"], None)),
+                             "mission script timed out")
+
+    def test_batch_refuses_to_start_while_a_mission_is_running(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            script = root / "airsim_intercept_mission.py"
+            script.write_text("import time\nwhile True:\n    time.sleep(0.2)\n")
+            before = {pid for pid, _ in batch.mission_processes()}
+            other = subprocess.Popen([sys.executable, str(script), "--config", "x"])
+            try:
+                deadline = time.monotonic() + 5
+                while other.pid not in {pid for pid, _ in batch.mission_processes()} and time.monotonic() < deadline:
+                    time.sleep(0.02)
+                out = root / "batch"
+                err = io.StringIO()
+                with patch.dict(sys.modules, {"cosysairsim": self.fake_airsim()}), \
+                        contextlib.redirect_stderr(err), contextlib.redirect_stdout(io.StringIO()):
+                    code = batch.main(["--scenarios", "hover", "--repeats", "1", "--out", str(out)])
+                self.assertEqual(code, 2)
+                self.assertIn("mission processes are already running; stop them first", err.getvalue())
+                self.assertIn(f"pid {other.pid}: airsim_intercept_mission.py", err.getvalue())
+                self.assertFalse((out / "hover_r1").exists())         # nothing was flown
+            finally:
+                other.kill()
+                other.wait()
+
+    def test_env_and_leftover_parsers(self):
+        self.assertEqual(batch.parse_env(["A=1", "B=two=words"]), {"A": "1", "B": "two=words"})
+        with self.assertRaises(Exception):
+            batch.parse_env(["NOVALUE"])
+        # this test process is not a mission child; the scan must not pick it up
+        self.assertEqual([name for pid, name in batch.leftover_processes(0.0) if pid == batch.os.getpid()], [])
+        self.assertIsInstance(batch.process_start_time(batch.os.getpid()), float)
+
+
+if __name__ == "__main__":
+    unittest.main()

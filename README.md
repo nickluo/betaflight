@@ -259,7 +259,20 @@ tracker `ON` on the arm edge, verified by the runner), and
 requires a sustained visual lock. The cloned run configuration sets
 `pwr_on_arm_grace=5`; the runner waits out boot grace rather than bypassing it.
 Without a launcher, RC throttle performs takeoff and POSHOLD+ALTHOLD settles the
-craft above 2 m before the `MISSION` trigger hands control to relative IMM-UKF guidance.
+craft above 2 m. With `--handover-phase DEG` the script then holds the hover
+until the balloon reaches that orbit angle (0 = the orbit point farthest from the
+takeoff site, where it crosses the line of sight at full speed) before the
+`MISSION` trigger hands control to the guidance; without a phase the trigger fires
+as soon as the hover is ready, so the takeoff's settling (6-12 s) picks the
+geometry. `--face-target` (off by default) additionally yaws the craft on the yaw
+stick until the balloon is within 3 deg of the camera axis - the ground alignment
+pointed at it before takeoff and it has moved since (handovers begin about 19 deg
+off the axis) - but that did not keep the tracker on a 16x20 px balloon, so it is
+not the default. A scripted handover is declared a standing
+start to the interceptor (`controller.standing_start`): the from-rest lateral laws
+of a ground launch, without the boost; the interceptor logs `Standing start
+(triggered in the air ...)`. The report keeps `phases.hover_handover` (bearing
+and orbit phase at the hover, at the handover and at the `MISSION` acknowledgement).
 Ground truth is used for setup, this takeoff handover, and scoring, not as
 target-position input to the vision-only guidance; radar is disabled.
 
@@ -306,8 +319,10 @@ so normal collision detection remains active. These are simulation settings,
 not certified hardware tuning.
 
 Success requires a **mission-phase common-world 3D distance <= 1 m**, followed
-by sixth-detent GPS Rescue, fresh upward-facing contact at the home landing
-location (not an earlier target contact aloft), landing within 8 m of home,
+by sixth-detent GPS Rescue, the craft at rest within 2 m of home when it
+disarms (and still there a moment later - a launcher-mounted home is about
+2 m above the ground beside it; a fresh upward-facing contact, when the
+simulator reports one, is recorded but not required),
 speed below 0.3 m/s, and automatic disarming. Sustained tracking loss ends the
 engagement and requests the same return path; a miss or failed return exits
 nonzero. The runner never kills unrelated processes, modifies the source
@@ -380,7 +395,7 @@ Offline regressions, in the same sourced ROS environment:
 cd src/test/sitl
 /usr/bin/python3 -m unittest airsim_intercept_mission_unittest \
     airsim_launcher_unittest airsim_control_test_unittest airsim_rescue_test_unittest \
-    sitl_joystick_test
+    airsim_scenario_batch_unittest sitl_joystick_test
 ```
 
 Offline regressions cover strict hit/return scoring, measured speed
@@ -724,6 +739,61 @@ this final matrix. A separate injected obstacle at the preferred balloon staging
 point was rejected and an alternate column succeeded; a blocked endpoint failed
 before arming and cleanup still completed. An absent RPC endpoint produced the
 bounded endpoint-specific diagnostic rather than an immediate opaque retry error.
+
+#### Five-scenario automated batch
+
+`airsim_scenario_batch.py` flies the five standard geometries on an already
+running simulator and writes the results and a summary:
+
+| Scenario (`--scenarios` key) | Balloon orbit | Desired closing speed | Launch |
+| --- | --- | --- | --- |
+| `acceptance` | 8 m at 2.5 m/s | 20 m/s | unlatched tray |
+| `latch` | 10 m at 3 m/s | 60 m/s | tray held 0.5 s after the first command |
+| `fast` | 10 m at 3 m/s | 60 m/s | unlatched tray |
+| `user` | 20 m at 5 m/s | 40 m/s | unlatched tray |
+| `hover` | 20 m at 5 m/s | 40 m/s | RC takeoff, hover, handover at orbit phase 0 (`--no-launcher --handover-phase 0`) |
+
+```bash
+source /opt/ros/jazzy/setup.bash && source ~/workspace/fpv_ws/install/setup.bash
+python3 src/test/sitl/airsim_scenario_batch.py --repeats 3            # all five, interleaved
+python3 src/test/sitl/airsim_scenario_batch.py --scenarios hover --repeats 4
+python3 src/test/sitl/airsim_scenario_batch.py --analyze /tmp/bf_scenarios/<batch>   # summarise again
+```
+
+Each repetition flies every selected scenario once, so no scenario owns a
+time window. The balloon offsets and everything else come from the profile
+(`--config`); the scenario arguments are added on top and `--extra ARG`
+(repeatable) is added last. The batch never starts or stops UE and refuses to
+start another mission while one is running. Per flight, under
+`<out>/<scenario>_r<i>/`, it keeps the mission's own artifacts (`mission/`),
+the console log, the simulator's ground truth of both vehicles at 40 Hz
+(`truth.csv`, column-compatible with the full-rate recorder), the MISSION
+on/off transitions (`events.csv`) and `batch.json`.
+
+Afterwards every flight is scored from those artifacts: outcome, closest
+approach, the pre-strike miss (the collision response is dropped and the last
+pre-strike relative state is carried to its closest approach, as
+`tools/airsim_diag/summarize.py` does), the launch-phase verdict (`Ground
+launch detected` and how the boost ended, read from `interceptor.log`; for the
+handover: no boost and the interceptor's `Standing start` line), the orbit phase
+and bearing at the `MISSION` acknowledgement of a handover,
+the return-to-home outcome and whether the flight counts as complete (timeout,
+balloon script exit, diverged simulator physics, an airborne handover that did
+not start at the configured point). Each scenario is then judged: hit rate at
+least `--min-hit-rate` (default 100%), pre-strike miss median at most
+`--max-median-miss` (0.5 m) and maximum at most `--max-miss` (1.0 m), every
+launcher flight launched from the ground and ended its boost at the latch
+release, every handover flew the from-rest laws (`Standing start`), every return
+came to rest within 2 m of home. `summary.md` (Chinese) and
+`results.json` go to the batch directory and the summary is printed. Exit
+code: 0 every scenario passed, 1 at least one failed, 2 the batch did not
+complete or could not be judged.
+
+Once the interceptor has struck the balloon the balloon script no longer
+enforces its 2 m motion envelope (the hit is the event under test); the
+balloon flies back onto its reference and the script logs the largest offset.
+If the balloon script dies for another reason after the engagement, the
+mission still flies its return and reports the exit as the run's error.
 
 #### Fast Rescue descent and touchdown detection
 

@@ -475,6 +475,28 @@ class InterceptMissionTest(unittest.TestCase):
     @patch.object(mission.rclpy, "shutdown")
     @patch.object(mission.control, "stop_process")
     @patch.object(mission.time, "sleep")
+    def test_cleanup_disarms_at_once_when_the_simulator_has_diverged(self, _sleep, _stop, _shutdown):
+        """Armed, 50 m up and at 3e7 m/s is not a flying craft: no RC cut and no 90 s wait for a
+        failsafe landing that cannot happen (2026-12-07: two flights spent those 90 s on 1e8 m)."""
+        test = self.make_mission()
+        test.armed_once = True
+        test.origin = (100, -30, -3)
+        test.rc = Mock()
+        test.sitl = Mock()
+        test.sitl.poll.return_value = None
+        test.gt = Mock(return_value={"pos": (1.0e8, -2.6e8, -53.0), "vel": (3.0e7, -2.0e7, 1.0e7),
+                                    "rpy": (0, 0, 0)})
+        test.modes = Mock(side_effect=[([0], 0), ([], 0)])
+        with patch.object(mission, "log") as logged:
+            test.teardown()
+        self.assertFalse(any("craft airborne" in str(call) for call in logged.call_args_list))
+        test.rc.set.assert_called_once_with(
+            arm=1000, throttle=1000, yaw=1500, trigger=1000, switch3=1000)
+        self.assertIsNone(test.report["error"])
+
+    @patch.object(mission.rclpy, "shutdown")
+    @patch.object(mission.control, "stop_process")
+    @patch.object(mission.time, "sleep")
     def test_cleanup_still_disarms_a_craft_on_the_ground_when_the_balloon_script_died(
             self, _sleep, _stop, _shutdown):
         test = self.make_mission()
@@ -906,6 +928,76 @@ class InterceptMissionTest(unittest.TestCase):
             params = parameters()
             mission.apply_interceptor_profile(params, SimpleNamespace(**{**base, **other}))
             self.assertNotIn("standing_start", params["controller"], other)
+
+    def test_simulator_profile_carries_the_simulators_sensors(self):
+        """The yaml is the real machine's profile (2026-12-07): its accelerometer calibration and
+        its camera intrinsics must not reach the simulator, whose IMU is bias-free and whose
+        camera is the one the mission sets up (--img-w/--img-h/--hfov)."""
+        def parameters():
+            return {"camera": {"width_px": 1920, "height_px": 1200, "fov_deg": 71.51, "use_gimbal": True,
+                               "intrinsics": [1333.0, 0.0, 960.0, 0.0, 1333.0, 600.0, 0.0, 0.0, 1.0]},
+                    "imu_bias": [0.0026, -0.0014, 0.0675], "guidance": {"backend": "leso"},
+                    "controller": {"v_pn_ref": 12.0}, "estimation": {}, "control": {}, "physics": {}}
+        base = dict(guidance_speed=20.0, climb_speed=20.0, turn_cap_factor=.8, rate_control_attenuation=False,
+                    max_tilt=None, terminal_floor=None, target_width=None, param=[])
+        self.assertEqual(mission.SIM_IMAGE_PX, (1536, 960))
+        self.assertEqual(mission.SIM_HFOV_DEG, 72.0)
+        for backend in ("leso", "imm_ukf", None):
+            params = parameters()
+            mission.apply_interceptor_profile(params, SimpleNamespace(**{**base, "guidance_backend": backend}))
+            self.assertEqual(params["imu_bias"], [0.0, 0.0, 0.0], backend)
+            self.assertEqual(params["camera"], {"width_px": 1536, "height_px": 960, "fov_deg": 72.0,
+                                                "use_gimbal": True}, backend)
+        # ...the same arguments that set the simulator's camera set the node's
+        params = parameters()
+        mission.apply_interceptor_profile(
+            params, SimpleNamespace(**{**base, "img_w": 1280, "img_h": 720, "hfov": 90.0}))
+        camera = params["camera"]
+        self.assertEqual((camera["width_px"], camera["height_px"], camera["fov_deg"]), (1280, 720, 90.0))
+        # ...and the CLI defaults are that camera
+        with tempfile.TemporaryDirectory() as directory:
+            binary = Path(directory) / "sitl.elf"
+            binary.touch()
+            args = mission.parse_arguments(["--binary", str(binary), "--eeprom", str(binary)])
+        self.assertEqual((args.img_w, args.img_h, args.hfov),
+                         (*mission.SIM_IMAGE_PX, mission.SIM_HFOV_DEG))
+
+    def test_yaml_backend_selects_the_profile_without_the_flag(self):
+        """--guidance-backend defaults to the yaml's backend: a yaml that says leso gets the leso
+        settings (observer profile, gyro attitude, diagnostics) without the flag, and a scripted
+        hover handover declares its standing start on that same verdict."""
+        def parameters(backend):
+            return {"guidance": {"backend": backend}, "controller": {"v_pn_ref": 12.0},
+                    "estimation": {}, "control": {}, "physics": {}}
+        base = dict(guidance_speed=20.0, climb_speed=20.0, turn_cap_factor=.8, rate_control_attenuation=False,
+                    max_tilt=None, terminal_floor=None, target_width=None, param=[], guidance_backend=None)
+        leso = parameters("leso")
+        mission.apply_interceptor_profile(leso, SimpleNamespace(**base))
+        self.assertEqual(leso["guidance"]["backend"], "leso")
+        self.assertEqual(leso["leso"]["wo"], 8.0)
+        self.assertEqual(leso["leso"]["debug_topic"], "/fpv/leso/debug")
+        self.assertIs(leso["estimation"]["gyro_attitude_during_mission"], True)
+        handed = parameters("leso")
+        mission.apply_interceptor_profile(handed, SimpleNamespace(**{**base, "launcher": False}))
+        self.assertIs(handed["controller"]["standing_start"], True)
+        for other, backend in (({}, "imm_ukf"), ({"launcher": True}, "leso"),
+                               ({"interactive": True}, "leso"), ({"guidance_backend": "imm_ukf"}, "leso")):
+            params = parameters(backend)
+            mission.apply_interceptor_profile(params, SimpleNamespace(**{**base, **other}))
+            self.assertNotIn("standing_start", params["controller"], (other, backend))
+        baseline = parameters("imm_ukf")
+        mission.apply_interceptor_profile(baseline, SimpleNamespace(**base))
+        self.assertNotIn("leso", baseline)
+        self.assertIs(baseline["estimation"]["gyro_attitude_during_mission"], False)
+        # the CLI wins over the yaml, both ways
+        override = parameters("imm_ukf")
+        mission.apply_interceptor_profile(override, SimpleNamespace(**{**base, "guidance_backend": "leso"}))
+        self.assertEqual(override["leso"]["wo"], 8.0)
+        other = parameters("leso")
+        mission.apply_interceptor_profile(other, SimpleNamespace(**{**base, "guidance_backend": "imm_ukf"}))
+        self.assertEqual(other["guidance"]["backend"], "imm_ukf")
+        self.assertNotIn("wo", other.get("leso", {}), "the leso profile must not be written for imm_ukf")
+        self.assertIs(other["estimation"]["gyro_attitude_during_mission"], False)
 
     def test_success_requires_hit_return_and_no_error(self):
         passed = {"intercept": {"outcome": "hit"}, "rth": {"outcome": "returned"}}
@@ -1551,6 +1643,38 @@ class InterceptMissionTest(unittest.TestCase):
         self.assertAlmostEqual(rth["height_m"], -2.0)                  # 2 m below the mounted home
         self.assertTrue(rth["ground_contact"])
         self.assertEqual(rth["ground_contact_info"]["position_ned_m"], (101.3, -29.2, -1.0))
+
+    @patch.object(mission.time, "sleep")
+    def test_return_ends_at_once_when_the_simulator_has_diverged(self, _sleep):
+        # 2026-12-07: a tumbling craft hit the ground at 27 m/s; the collision response gave it
+        # 367 m/s and then 1e8 m/s, and the return was "supervised" for four minutes
+        test = self.prepare_return(
+            {"pos": (213.0, -30.0, -15.0), "vel": (3.0e7, -2.0e7, 1.0e7), "modes": [0, 1, 3, 11, 56]}, 200)
+        with self.assertRaisesRegex(RuntimeError, "simulator physics diverged \\(|v| 3.74e\\+07 m/s, 113 m from home"):
+            test.return_home()
+        self.assertEqual(test.sample.call_count, 2)             # the mission-stop look, then the first look of the return
+        # a speed a craft can have is supervised on, right to its landing
+        fast = {"pos": (113.0, -30.0, -15.0), "vel": (24.9, 0, 0), "modes": [0, 1, 3, 11, 56], "rpy": (0, 0, 0)}
+        landed = {"pos": (100.0, -30.0, -3.0), "vel": (0, 0, 0), "modes": [], "rpy": (0, 0, 0)}
+        test = self.prepare_return(fast, 200)
+        # the mission-stop look, then the return's first look (24.9 m/s, rescue engaged), the
+        # landing look and the six settle polls
+        test.sample = Mock(side_effect=[landed, fast, landed] + [landed] * mission.RTH_SETTLE_SAMPLES)
+        test.return_home()
+        self.assertEqual(test.report["phases"]["rth"]["outcome"], "returned")
+        self.assertEqual(test.sample.call_count, 3 + mission.RTH_SETTLE_SAMPLES)
+        self.assertAlmostEqual(test.report["phases"]["rth"]["quality"]["peak_horizontal_speed_m_s"], 24.9)
+
+    @patch.object(mission.time, "sleep")
+    def test_degraded_return_ends_at_once_when_the_simulator_has_diverged(self, _sleep):
+        # the no-GPS-fix descent is supervised by its own loop: same rule there. (2026-12-07:
+        # flight user_r3 spent 73 s in the homing loop and then 170 s in this one.)
+        test = self.prepare_return(
+            {"pos": (213.0, -30.0, -15.0), "vel": (3.0e7, -2.0e7, 1.0e7), "modes": [0, 1, 3]}, 200)
+        with self.assertRaisesRegex(RuntimeError, "simulator physics diverged"):
+            test.supervise_degraded_rth(time.monotonic())
+        self.assertEqual(test.sample.call_count, 1)             # the first look was enough
+        self.assertEqual(test.report["phases"]["rth"]["outcome"], "degraded")
 
     @patch.object(mission.time, "sleep")
     def test_return_rejects_landing_farther_than_two_metres_from_home(self, _sleep):

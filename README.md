@@ -795,6 +795,20 @@ balloon flies back onto its reference and the script logs the largest offset.
 If the balloon script dies for another reason after the engagement, the
 mission still flies its return and reports the exit as the run's error.
 
+The strike itself costs the interceptor nothing since 2026-12-07: the
+simulator (cosys_airsim) gives a contact with the balloon (`TargetDrone`)
+no impulse - `FastPhysicsEngine` leaves such a contact unanswered and the
+vehicle's sweeps ignore the balloon's pawn. Until then every hit was
+answered like a wall: 7-15 m/s lost and thousands of deg/s of spin, after
+which the craft fell 8-46 m (in 6 of 35 strikes to the ground) before the
+return took over. A hit is still scored from the truth (closest approach) and the
+balloon script's own record or proximity, so the per-flight `有碰撞` note
+is no longer expected, and the pre-strike miss is the recorded closest
+approach. A diverged simulator is flagged only from the flight's own start
+(the recorder starts before the mission script resets the simulator), and
+the mission script ends a return at once when the craft's speed passes
+100 m/s.
+
 #### Fast Rescue descent and touchdown detection
 
 `gps_rescue_descend_rate=200` and `gps_rescue_landing_rate=50` request 2 m/s

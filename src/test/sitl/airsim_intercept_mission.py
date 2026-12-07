@@ -95,6 +95,10 @@ RTH_LANDING_RADIUS_M = 2.0
 RTH_LANDING_HEIGHT_M = (-3.5, 1.0)   # ... and 3.5 m below at most, 1 m above at most, the home
                                      # altitude (`height` = home altitude minus craft altitude)
 RTH_SETTLE_SAMPLES = 6               # polls after the disarm edge: a landed craft stays, a dropped one falls
+# No multirotor here flies this fast: the simulator's state has blown up. A tumbling craft hit the
+# ground at 27 m/s, the collision response gave it 367 m/s and then 1e8 m/s (2026-12-07), and the
+# return was "supervised" for minutes. The return ends at once with that reason instead.
+DIVERGED_SPEED_M_S = 100.0
 HIT_DISTANCE = 1.0  # m, common-world ground-truth intercept threshold
 ARM_TRIGGER_WAIT = 60.0
 
@@ -119,23 +123,58 @@ INTERACTIVE_CONTROLS = (
 # camera holds at least 90 - this value above the body nose.
 LAUNCHER_PITCH_MISSION_MAX = 70.0
 
+# The simulator's camera: the image the simulator delivers (airsim_settings.json, checked against
+# --img-w/--img-h) and the horizontal FOV --hfov sets with simSetCameraFov. Also what the
+# interceptor node must assume for these flights - its yaml carries the REAL camera's intrinsics.
+SIM_IMAGE_PX = (1536, 960)
+SIM_HFOV_DEG = 72.0
+
 
 def apply_interceptor_profile(params, args):
-    """Keep shared YAML tuning; apply only CLI limits and the SITL attitude source."""
+    """Keep the yaml's shared tuning; apply the CLI limits, the simulator's sensors (camera,
+    bias-free IMU) and the SITL attitude source."""
     params["estimation"]["gyro_attitude_during_mission"] = False
+    # The yaml is the REAL machine's profile (2026-12-07): what describes the vehicle must not
+    # reach the simulator. Its accelerometer calibration (imu_bias) is not the simulator's: the
+    # simulator's IMU is bias-free (user rule: AirSim zeros, the real machine the calibrated
+    # vector). Its camera is not the simulator's either: the node takes the camera this script
+    # sets up (SIM_IMAGE_PX / SIM_HFOV_DEG, i.e. --img-w/--img-h/--hfov). intrinsics would take
+    # precedence over fov_deg, so it is dropped.
+    params["imu_bias"] = [0.0, 0.0, 0.0]
+    params.setdefault("camera", {}).update(
+        width_px=int(getattr(args, "img_w", SIM_IMAGE_PX[0])),
+        height_px=int(getattr(args, "img_h", SIM_IMAGE_PX[1])),
+        fov_deg=float(getattr(args, "hfov", SIM_HFOV_DEG)))
+    params["camera"].pop("intrinsics", None)
     # Guidance backend A/B (drone_interceptor guidance.backend): the LESO
-    # LOS-space observer (leso.*) or the IMM-UKF baseline. The yaml carries
-    # the HOT/harness profile; when the LESO runs HERE the deployed-detector
-    # COLD profile is layered on top (lambda_az frame jitter measured 24.7 deg
-    # rms / bbox size +-15-25% over-bound: without this the observer rails and
-    # the camera guard aborts; see drone_interceptor doc/leso_dev_plan.md P4).
-    if getattr(args, "guidance_backend", None):
-        params.setdefault("guidance", {})["backend"] = args.guidance_backend
+    # LOS-space observer (leso.*) or the IMM-UKF baseline. Since 2026-12-07 the
+    # yaml (drone_interceptor config/relative_imm_ukf_params.yaml) carries this
+    # deployed-detector profile itself - it was synced from here so that the
+    # real machine and the simulator run one set of control parameters
+    # (lambda_az frame jitter measured 24.7 deg rms / bbox size +-15-25%
+    # over-bound: without it the observer rails and the camera guard aborts;
+    # see drone_interceptor doc/leso_dev_plan.md P4). The ROS harness keeps the
+    # former hot profile through the extra_params overlay in its
+    # prototype/run_scenario.sh.
+    # The leso settings follow the backend the node will run - the CLI's, else the yaml's (leso
+    # since the user's 2026-12-07 edit) - not the CLI flag alone.
+    leso_run = (getattr(args, "guidance_backend", None)
+                or params.get("guidance", {}).get("backend")) == "leso"
+    if getattr(args, "guidance_backend", None) or leso_run:
+        if getattr(args, "guidance_backend", None):
+            params.setdefault("guidance", {})["backend"] = args.guidance_backend
         # full-rate LESO diagnostics stream (consumed by the offline recorder)
         params.setdefault("leso", {})["debug_topic"] = "/fpv/leso/debug"
-        if args.guidance_backend == "leso":
-            # AirSim (deployed-detector) profile. The yaml carries the hot/harness
-            # values; these override what differs with the real tracker chain.
+        if leso_run:
+            # AirSim (deployed-detector) profile - the same values the yaml now
+            # carries (synced 2026-12-07): for a leso run this is a same-value
+            # rewrite, kept as the mission's explicit declaration. Change both
+            # together (test_profile_matches_airsim_mission in drone_interceptor
+            # test/leso_params_consistency_test.py compares them). The keys set
+            # below this block (estimation.freeze_width / w_guess, the controller
+            # limits) are no longer leso-only in the yaml: an imm_ukf run takes
+            # them from the yaml too (gyro_attitude_during_mission is still
+            # forced to False above for it).
             # Ground truth for these numbers: full-rate recordings (bbox / gimbal /
             # IMU / truth) replayed through the real estimator, 2026-11-25 — see
             # drone_interceptor/doc/leso_dev_plan.md "P6".
@@ -265,7 +304,7 @@ def apply_interceptor_profile(params, args):
     # ...with the leso backend only: the from-rest laws are the observer's, and without them the
     # node would not call it a standing start.
     if (not getattr(args, "launcher", False) and not getattr(args, "interactive", False)
-            and getattr(args, "guidance_backend", None) == "leso"):
+            and leso_run):
         params.setdefault("controller", {})["standing_start"] = True
     controller = params["controller"]
     controller["v_des"] = args.guidance_speed
@@ -2259,6 +2298,7 @@ class InterceptMission:
             closest = distance if closest is None else min(closest, distance)
             height = self.origin[2] - state["pos"][2]
             velocity = math.hypot(*state["vel"])
+            self.check_not_diverged(state)
             quality.update(time.monotonic() - start,
                            tuple(p - o for p, o in zip(state["pos"][:2], self.origin[:2])),
                            state["vel"], state["rpy"])
@@ -2328,6 +2368,15 @@ class InterceptMission:
                 return False, state["pos"][2]
         return True, z_at_disarm
 
+    def check_not_diverged(self, state):
+        """Both return supervisions end at once when the simulator's state has blown up
+        (DIVERGED_SPEED_M_S): there is nothing left to fly home."""
+        velocity = math.hypot(*state["vel"])
+        if velocity > DIVERGED_SPEED_M_S:
+            distance = math.hypot(state["pos"][0] - self.origin[0], state["pos"][1] - self.origin[1])
+            raise RuntimeError(f"simulator physics diverged (|v| {velocity:.3g} m/s, "
+                               f"{distance:.3g} m from home): nothing is left to fly home")
+
     def supervise_degraded_rth(self, start):
         """Supervise the no-GPS-fix degrade descent. The firmware lands the
         craft where it is and auto-disarms; the mission reports a safe
@@ -2341,6 +2390,7 @@ class InterceptMission:
         disarm_since = start  # previous poll before a disarm observation
         while time.monotonic() - start < RTH_WAIT:
             state = self.sample()
+            self.check_not_diverged(state)
             self.poll_link_diagnostics(min_age=1.0)
             if rescue_controller(state["modes"]) is not None and 58 not in state["modes"]:
                 log("GPS fix recovered mid-descent: rescue controller engaged; "
@@ -2525,9 +2575,15 @@ class InterceptMission:
 
         Deliberately not read through sample(): that raises as soon as a supervised process
         has died, and the exception was swallowed here, so a dead balloon script made cleanup
-        take the grounded branch and disarm a craft that was still flying (2026-12-04)."""
+        take the grounded branch and disarm a craft that was still flying (2026-12-04).
+
+        A simulator state that has blown up (speed beyond any flight) is not a flying craft
+        whatever it reads: there is nothing to wait for, so cleanup disarms at once instead of
+        cutting RC and waiting 90 s for a failsafe landing (2026-12-07)."""
         state = self.gt()
         modes, _ = self.modes()
+        if math.hypot(*state["vel"]) > DIVERGED_SPEED_M_S:
+            return False
         return 0 in modes and self.origin[2] - state["pos"][2] > 2.5
 
     def teardown(self, error=None):
@@ -2859,9 +2915,9 @@ def parse_arguments(argv=None):
                         default=False, help="body-rate attenuation (off for Betaflight SITL)")
     parser.add_argument("--pitch-aim", type=float, default=None,
                         help="override bridge gimbal.pitch_aim (deg) if detection needs it")
-    parser.add_argument("--hfov", type=float, default=72.0)
-    parser.add_argument("--img-w", type=int, default=1536)
-    parser.add_argument("--img-h", type=int, default=960)
+    parser.add_argument("--hfov", type=float, default=SIM_HFOV_DEG)
+    parser.add_argument("--img-w", type=int, default=SIM_IMAGE_PX[0])
+    parser.add_argument("--img-h", type=int, default=SIM_IMAGE_PX[1])
 
     config_probe, _ = parser.parse_known_args(argv)
     if config_probe.config is not None:

@@ -197,14 +197,22 @@ def mission_window(events_path, console, truth, reference_time):
     return start, (truth[-1][0] if truth else ((epoch(outcome) if outcome else reference_time) + 1.0))
 
 
+def closing(row):
+    """The range is still shrinking at this truth row ((t, c_pos, c_vel, t_pos, t_vel))."""
+    return sum((t - c) * (vt - vc) for t, c, vt, vc in zip(row[7:10], row[1:4], row[10:13], row[4:7])) < 0.0
+
+
 def pre_strike_pass(truth, start, end):
     """The pass as it would have been without the strike, from the truth inside [start, end].
 
-    Every hit ends with the interceptor striking the balloon; the recorded minimum distance then
-    lies after the strike in most hits and describes the collision response. So: find the minimum,
-    look for the strike (the interceptor's speed dropping by more than 3 m/s between two samples
-    from the first sample within 5 m up to 1 s past the minimum) and carry the relative position
-    and velocity of the last sample before it straight on to their closest approach.
+    Every hit ends with the interceptor striking the balloon. While the simulator answered the
+    strike with an impulse (until 2026-12-07), the recorded minimum distance lay after it and
+    described the collision response: the strike was found from the interceptor's speed dropping by
+    more than 3 m/s between two samples (from the first sample within 5 m up to 1 s past the
+    minimum) and the last sample before it was carried straight on. The simulator now gives no
+    impulse: the pass is free and its minimum lies between two samples, so the last sample on the
+    way in is carried on to the interpolated closest approach. Either way the result is the
+    closest approach of the free pass.
 
     -> None, or dict(strike, closest_m, miss_m, up_m, cross_m, t_closest):
        up positive = interceptor below the target; cross = where the target is relative to the
@@ -223,7 +231,12 @@ def pre_strike_pass(truth, start, end):
         if speed[i] - speed[i - 1] < -3.0:
             strike = i
             break
-    pre = j if strike is None else strike - 1
+    if strike is None:
+        pre = j
+        while pre > 0 and not closing(win[pre]):                 # the last sample on the way in
+            pre -= 1
+    else:
+        pre = strike - 1
     row = win[pre]
     rel = [t - c for t, c in zip(row[7:10], row[1:4])]         # target minus interceptor, NED
     vel = [t - c for t, c in zip(row[10:13], row[4:7])]
@@ -235,6 +248,23 @@ def pre_strike_pass(truth, start, end):
     return dict(strike=strike is not None, closest_m=dist[j], miss_m=math.sqrt(sum(c * c for c in carried)),
                 up_m=-carried[2], cross_m=carried[1] * hx - carried[0] * hy,
                 t_closest=win[j][0])
+
+
+def flight_start(truth, origin, started):
+    """Wall time from which the truth shows this flight. The recorder starts before the mission
+    script resets the simulator, so its first samples are the previous flight's last state - and a
+    simulator that blew up stays blown up until that reset (2026-12-07: two handover flights were
+    flagged for the previous flight's divergence). The flight begins at the first sample with the
+    craft within 5 m of the takeoff point the mission recorded; without that, 3 s after the
+    mission script was launched (it resets the simulator first thing), when that moment lies in
+    the record; otherwise the whole record."""
+    if origin is not None:
+        for row in truth:
+            if math.hypot(row[1] - origin[0], row[2] - origin[1]) <= 5.0:
+                return row[0]
+    if started and truth and truth[0][0] <= started + 3.0 <= truth[-1][0]:
+        return started + 3.0
+    return None
 
 
 def physics_diverged(truth, start=None, end=None):
@@ -358,7 +388,8 @@ def analyze_flight(flight_dir, scenario, config=None):
     flight["truth_samples"] = len(truth)
     window = mission_window(flight_dir / "events.csv", console, truth, batch.get("started"))
     flight["pass"] = pre_strike_pass(truth, *window) if window else None
-    flight["physics_diverged"] = physics_diverged(truth) if truth else None
+    flight["physics_diverged"] = (physics_diverged(truth, flight_start(truth, flight["origin"], batch.get("started")))
+                                  if truth else None)
     return flight
 
 

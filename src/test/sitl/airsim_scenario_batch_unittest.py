@@ -119,6 +119,22 @@ class ScenarioBatchTest(unittest.TestCase):
         self.assertAlmostEqual(result["miss_m"], math.hypot(0.4, 0.5), places=2)
         self.assertAlmostEqual(result["up_m"], 0.5, places=2)
 
+    def test_a_free_pass_whose_closest_approach_falls_between_samples_is_interpolated(self):
+        """Since 2026-12-07 the simulator gives no impulse at the strike: there is no speed drop to
+        find, and the recorded minimum is a sample up to half a sample interval away from the true
+        closest approach. The last closing sample is carried on instead (here: the pass of the
+        geometry test, 0.4 m beside and 0.5 m below the target, with its closest approach half a
+        sample off the 40 Hz grid)."""
+        rows = straight_pass(offset_y=0.4, t_closest=102.5 + 0.0125)
+        sampled = min(math.dist(r[7:10], r[1:4]) for r in rows)
+        self.assertGreater(sampled, 0.66)                                  # hypot(0.25, 0.4, 0.5): overstated
+        result = batch.pre_strike_pass(rows, 100.0, 105.0)
+        self.assertFalse(result["strike"])
+        self.assertAlmostEqual(result["miss_m"], math.hypot(0.4, 0.5), places=5)
+        self.assertAlmostEqual(result["cross_m"], -0.4, places=5)          # the sign convention of the geometry test
+        self.assertAlmostEqual(result["up_m"], 0.5, places=5)
+        self.assertAlmostEqual(result["closest_m"], sampled, places=5)    # the recorded figure is kept as is
+
     def test_pass_ignores_samples_that_are_not_finite(self):
         rows = straight_pass(offset_y=0.3, below=0.6)
         rows.insert(len(rows) // 2, (102.5, float("nan"), 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0))
@@ -436,6 +452,44 @@ class ScenarioBatchTest(unittest.TestCase):
         self.assertTrue(f["physics_diverged"] and f["balloon_exited"])
         self.assertEqual(f["rth"], "failed")
         self.assertEqual(batch.flight_problem(f), "simulator physics diverged")
+
+    def test_a_divergence_left_over_from_the_previous_flight_is_not_this_flight_s(self):
+        """The recorder starts before the mission script resets the simulator. After a flight blew
+        the simulator up, the next flight's first truth samples are still at 1e8 m until that
+        reset; they are not the next flight's divergence (2026-12-07: two handover flights were
+        flagged for the flight before them and failed the scenario)."""
+        origin = [-255.0, -2.0, -1.4]
+
+        def flat(t, pos, vel):                                  # a truth row: the target parked 50 m up
+            return (t, *pos, *vel, 0.0, 0.0, -50.0, 0.0, 0.0, 0.0)
+        stale = [flat(t, (4.4e8, -2.6e8, -3.9e8), (1.4e5, -8.4e4, -1.26e5)) for t in (98.0, 98.5, 99.0)]
+        placed = [flat(99.5, tuple(origin), (0.0, 0.0, 0.0))]   # reset: the craft on its takeoff point
+        blow = [flat(103.0, (10.0, 0.0, -50.0), (1.0e7, -2.0e6, 3.0e6))]
+        with tempfile.TemporaryDirectory() as directory:
+            flight = self.make_flight(directory, "hover_r1", batch.SCENARIOS["hover"], ground_launch=0, balloon="none",
+                                      samples=stale + placed + straight_pass(start=100.0, end=105.0),
+                                      report={"phases": {"intercept": {"outcome": "hit", "closest_distance_m": 0.5, "duration_s": 7.3},
+                                                         "rth": {"outcome": "returned"}},
+                                              "origin_ned_m": origin, "error": None, "passed": True})
+            (flight / "batch.json").write_text(json.dumps(dict(started=98.3)))
+            f = batch.analyze_flight(flight, batch.SCENARIOS["hover"])
+            self.assertFalse(f["physics_diverged"])
+            self.assertIsNone(batch.flight_problem(f))
+            # ...while a blow-up of this flight's own, after it started, still is one
+            g = batch.analyze_flight(self.make_flight(directory, "hover_r2", batch.SCENARIOS["hover"], ground_launch=0, balloon="none",
+                                                      samples=stale + placed + straight_pass(start=100.0, end=105.0) + blow,
+                                                      report={"phases": {"intercept": {"outcome": "hit", "closest_distance_m": 0.5, "duration_s": 7.3},
+                                                                         "rth": {"outcome": "failed", "error": "x"}},
+                                                              "origin_ned_m": origin, "error": "x", "passed": False}),
+                                    batch.SCENARIOS["hover"])
+            self.assertTrue(g["physics_diverged"])
+        # without a takeoff point the flight starts 3 s after the mission script was launched
+        rows = stale + placed + straight_pass(start=100.0, end=105.0)
+        self.assertFalse(batch.physics_diverged(rows, batch.flight_start(rows, None, 99.0)))
+        self.assertTrue(batch.physics_diverged(rows, batch.flight_start(rows, None, None)))
+        self.assertEqual(batch.flight_start(rows, origin, None), 99.5)
+        # ...and when the launch time lies outside the record, the whole record is judged
+        self.assertIsNone(batch.flight_start(rows, None, 1.7e9))
 
     def test_judge_passes_a_clean_scenario_and_names_what_fails(self):
         acceptance = batch.SCENARIOS["acceptance"]

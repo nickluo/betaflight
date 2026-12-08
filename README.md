@@ -795,16 +795,25 @@ balloon flies back onto its reference and the script logs the largest offset.
 If the balloon script dies for another reason after the engagement, the
 mission still flies its return and reports the exit as the run's error.
 
-The strike itself costs the interceptor nothing since 2026-12-07: the
-simulator (cosys_airsim) gives a contact with the balloon (`TargetDrone`)
-no impulse - `FastPhysicsEngine` leaves such a contact unanswered and the
-vehicle's sweeps ignore the balloon's pawn. Until then every hit was
-answered like a wall: 7-15 m/s lost and thousands of deg/s of spin, after
-which the craft fell 8-46 m (in 6 of 35 strikes to the ground) before the
-return took over. A hit is still scored from the truth (closest approach) and the
-balloon script's own record or proximity, so the per-flight `有碰撞` note
-is no longer expected, and the pre-strike miss is the recorded closest
-approach. A diverged simulator is flagged only from the flight's own start
+The strike itself is a finite-mass exchange since 2026-12-07 (cosys_airsim
+`FastPhysicsEngine::applySoftTargetContacts`): the balloon answers as a light
+free body, so the interceptor keeps about 95 % of its closing speed (about
+1 m/s lost at 20 m/s; over the 15 strikes of a batch the truth speed changed
+by 0.6-2.3 m/s across the closest sample, against -0.4..1.4 m/s with no
+contact at all) and takes a turn of at most a few rad/s (58-313 deg/s within
+0.5 s of the pass). The balloon is thrown off at about 6 m/s and its own
+controller flies it back (2.2-5.0 m off, back within 2.7-3.4 s). Earlier that
+day every hit was answered like a wall: 7-15 m/s lost and thousands of deg/s
+of spin, after which the craft fell 8-46 m (in 6 of 35 strikes to the
+ground). The exchange is evaluated from the two vehicles' kinematic states
+at 800 Hz, not from UE contacts, and the pawns ignore each other in their
+sweeps, so the per-flight `有碰撞` note is no longer expected; a hit is
+still scored from the truth (closest approach) and the balloon script's
+proximity check, and the pre-strike miss is the recorded closest approach.
+The strength is tunable without a rebuild (`EffectiveMass` 0.1 kg,
+`BalloonShare` 0.3, `ArmScale` 0.1 by default) under `FastPhysicsEngine` /
+`SoftTarget` in the simulator's settings file. A diverged simulator is
+flagged only from the flight's own start
 (the recorder starts before the mission script resets the simulator), and
 the mission script ends a return at once when the craft's speed passes
 100 m/s.

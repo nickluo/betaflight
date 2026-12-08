@@ -999,6 +999,52 @@ class InterceptMissionTest(unittest.TestCase):
         self.assertNotIn("wo", other.get("leso", {}), "the leso profile must not be written for imm_ukf")
         self.assertIs(other["estimation"]["gyro_attitude_during_mission"], False)
 
+    def test_simulator_target_and_camera_scale_reach_every_backend(self):
+        """The simulator's target width and per-pixel image brake do not depend on the guidance
+        backend, and the yaml carries the real machine's (w_guess 0.8, visual_speed_gain 2520):
+        whatever the backend, a simulator flight runs on the simulator's own (2026-12-07 review:
+        an imm_ukf run took the real target's width with the width frozen, i.e. a range locked at
+        0.62 of the truth)."""
+        def parameters():
+            return {"guidance": {"backend": "imm_ukf"},
+                    "controller": {"v_pn_ref": 12.0, "visual_speed_gain": 2520.0},
+                    "estimation": {"freeze_width": True, "w_guess": 0.8},
+                    "leso": {}, "control": {}, "physics": {}}
+        base = dict(guidance_speed=20.0, climb_speed=20.0, turn_cap_factor=.8, rate_control_attenuation=False,
+                    max_tilt=None, terminal_floor=None, target_width=None, param=[])
+        self.assertEqual((mission.SIM_TARGET_WIDTH_M, mission.SIM_VISUAL_SPEED_GAIN), (1.3, 2000.0))
+        for backend in ("imm_ukf", "leso", None):
+            params = parameters()
+            mission.apply_interceptor_profile(params, SimpleNamespace(**{**base, "guidance_backend": backend}))
+            self.assertIs(params["estimation"]["freeze_width"], True, backend)
+            self.assertEqual(params["estimation"]["w_guess"], 1.3, backend)
+            self.assertEqual(params["controller"]["visual_speed_gain"], 2000.0, backend)
+        # --target-width still has the last word on the width
+        params = parameters()
+        mission.apply_interceptor_profile(params, SimpleNamespace(**{**base, "target_width": 1.0}))
+        self.assertEqual(params["estimation"]["w_guess"], 1.0)
+
+    def test_param_overrides_infer_types_and_take_arrays(self):
+        """--param k=v (start_ros): the value takes the type the key already has in the profile -
+        the node refuses a parameter of another type - and an array parameter takes a list of
+        numbers, never a string (a string there kept the node from starting)."""
+        params = {"leso": {"wo": 8.0, "N": 5.0}, "camera": {"width_px": 1536, "fov_deg": 72.0},
+                  "leso.debug_topic_like": "x", "imu_bias": [0.0, 0.0, 0.0], "guidance": {"backend": "leso"}}
+        out = mission.apply_param_overrides(params, ["leso.wo=10", "camera.width_px=1280",
+                                                     "camera.fov_deg=90", "guidance.backend=imm_ukf",
+                                                     "imu_bias=[0.1, 0, 0]", "leso.new_key=2.5",
+                                                     "new.group.flag=true"])
+        self.assertEqual(out, {"leso.wo": 10.0, "camera.width_px": 1280, "camera.fov_deg": 90.0,
+                               "guidance.backend": "imm_ukf", "imu_bias": [0.1, 0, 0],
+                               "leso.new_key": 2.5, "new.group.flag": True})
+        self.assertIs(type(params["leso"]["wo"]), float)
+        self.assertIs(type(params["camera"]["width_px"]), int)
+        self.assertIs(params["new"]["group"]["flag"], True)
+        for refused, message in ((["leso.wo"], "key=value"), (["imu_bias=[a, b]"], "list of numbers"),
+                                 (["imu_bias=[0.1, 0, 0"], "list of numbers"), (["imu_bias=[true, 0, 0]"], "list")):
+            with self.subTest(refused=refused), self.assertRaisesRegex(RuntimeError, message):
+                mission.apply_param_overrides({"leso": {"wo": 8.0}, "imu_bias": [0.0, 0.0, 0.0]}, refused)
+
     def test_success_requires_hit_return_and_no_error(self):
         passed = {"intercept": {"outcome": "hit"}, "rth": {"outcome": "returned"}}
         self.assertTrue(mission.mission_passed(passed, None))

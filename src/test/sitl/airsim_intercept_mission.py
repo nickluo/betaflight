@@ -124,10 +124,16 @@ INTERACTIVE_CONTROLS = (
 LAUNCHER_PITCH_MISSION_MAX = 70.0
 
 # The simulator's camera: the image the simulator delivers (airsim_settings.json, checked against
-# --img-w/--img-h) and the horizontal FOV --hfov sets with simSetCameraFov. Also what the
-# interceptor node must assume for these flights - its yaml carries the REAL camera's intrinsics.
+# --img-w/--img-h) at the horizontal FOV --hfov (applied with simSetCameraFov on launcher runs).
+# Also what the interceptor node must assume for these flights - its yaml carries the REAL
+# camera's intrinsics.
 SIM_IMAGE_PX = (1536, 960)
 SIM_HFOV_DEG = 72.0
+# The simulator balloon's effective visual width and the per-pixel image brake (px*m/s) tuned on
+# that camera: what every simulator flight runs with, whichever the backend - the yaml carries the
+# real machine's (w_guess 0.8, visual_speed_gain 2520), which must not reach a simulator flight.
+SIM_TARGET_WIDTH_M = 1.3
+SIM_VISUAL_SPEED_GAIN = 2000.0
 
 
 def apply_interceptor_profile(params, args):
@@ -166,15 +172,15 @@ def apply_interceptor_profile(params, args):
         # full-rate LESO diagnostics stream (consumed by the offline recorder)
         params.setdefault("leso", {})["debug_topic"] = "/fpv/leso/debug"
         if leso_run:
-            # AirSim (deployed-detector) profile - the same values the yaml now
-            # carries (synced 2026-12-07): for a leso run this is a same-value
+            # AirSim (deployed-detector) profile - the same leso.* values the yaml
+            # now carries (synced 2026-12-07): for a leso run this is a same-value
             # rewrite, kept as the mission's explicit declaration. Change both
             # together (test_profile_matches_airsim_mission in drone_interceptor
-            # test/leso_params_consistency_test.py compares them). The keys set
-            # below this block (estimation.freeze_width / w_guess, the controller
-            # limits) are no longer leso-only in the yaml: an imm_ukf run takes
-            # them from the yaml too (gyro_attitude_during_mission is still
-            # forced to False above for it).
+            # test/leso_params_consistency_test.py compares them). The floor gate
+            # and the visual floor set below are control values the yaml carries
+            # too; the simulator's target width and per-pixel gain are written for
+            # every backend after this block (gyro_attitude_during_mission is
+            # still forced to False above for imm_ukf).
             # Ground truth for these numbers: full-rate recordings (bbox / gimbal /
             # IMU / truth) replayed through the real estimator, 2026-11-25 — see
             # drone_interceptor/doc/leso_dev_plan.md "P6".
@@ -253,18 +259,13 @@ def apply_interceptor_profile(params, args):
             # (recording replay: along-track error -2.19 -> -0.34 m/s with the
             # gyro attitude).
             params["estimation"]["gyro_attitude_during_mission"] = True
-            # Width prior: FREEZE at the detector-equivalent size. The monocular
-            # w_est converged 0.56..0.81 run to run (3x r_est scale error), which
-            # mistimed every range-keyed gate. 1.3 m = bbox width x range / focal
-            # measured on a recording (1.26-1.48 m over 6-70 m); 1.8 (the earlier
-            # value) made r_est 1.5-2.1x the true range.
-            params["estimation"]["freeze_width"] = True
-            params["estimation"]["w_guess"] = 1.3
-            # Pre-SFT axial chain: an orbiting target's endgame LOS rate is
-            # physically >= v_perp/r, so the stock 0.15 rad/s floor gate never
-            # engaged and the image brake stalled the closure (5.48 m radial miss).
+            # Axial chain: an orbiting target's endgame LOS rate is physically
+            # >= v_perp/r, so the stock 0.15 rad/s floor gate never engaged and
+            # the image brake stalled the closure (5.48 m radial miss). The floor
+            # gate and the 11 m/s floor are control values (the yaml carries the
+            # same ones); the per-pixel gain depends on the camera and is written
+            # for every backend below (SIM_VISUAL_SPEED_GAIN).
             params["controller"]["terminal_speed_los_rate_threshold"] = 0.6
-            params["controller"]["visual_speed_gain"] = 2000.0
             params["controller"]["visual_speed_floor"] = 11.0
             # Respect the gimbal's MISSION window: the pitch-only camera cannot point
             # below nose + (90 - pitch_mission_max) = 20 deg (apply_bridge_profile). Every
@@ -306,6 +307,19 @@ def apply_interceptor_profile(params, args):
     if (not getattr(args, "launcher", False) and not getattr(args, "interactive", False)
             and leso_run):
         params.setdefault("controller", {})["standing_start"] = True
+    # The simulator's own target and camera scale, for EVERY backend: the node's width
+    # lock and its per-pixel image brake do not depend on the guidance backend, and the
+    # yaml carries the real machine's values here (w_guess 0.8, visual_speed_gain 2520
+    # since the user's 2026-12-07 edit), which must not reach a simulator flight.
+    # Width prior: FREEZE at the detector-equivalent size. The monocular w_est
+    # converged 0.56..0.81 run to run (3x r_est scale error), which mistimed every
+    # range-keyed gate. 1.3 m = bbox width x range / focal measured on a recording
+    # (1.26-1.48 m over 6-70 m).
+    params["estimation"]["freeze_width"] = True
+    params["estimation"]["w_guess"] = SIM_TARGET_WIDTH_M
+    # Per-pixel image brake (px*m/s over the floor set above), calibrated on the
+    # simulator camera (SIM_IMAGE_PX at SIM_HFOV_DEG).
+    params["controller"]["visual_speed_gain"] = SIM_VISUAL_SPEED_GAIN
     controller = params["controller"]
     controller["v_des"] = args.guidance_speed
     controller["v_pn_ref"] = min(args.guidance_speed, controller["v_pn_ref"])
@@ -326,13 +340,66 @@ def apply_interceptor_profile(params, args):
     # (0.25 s of vertical/axial timing error at 12 m/s is 3 m; at 6 m/s it is 1.5 m).
     if args.terminal_floor is not None:
         params["controller"]["terminal_speed_floor"] = args.terminal_floor
-    # Monocular width prior: the yaml default is a generic guess; the AirSim balloon's effective
-    # width (from close-range bbox * GT distance / focal) is ~1.2 m. An inaccurate prior biases
-    # r_est ~proportionally (no radar in these runs) and with it every range-keyed gate and the
-    # vertical arrival decomposition.
+    # Monocular width prior override (--target-width): the mission writes the simulator
+    # balloon's effective width (SIM_TARGET_WIDTH_M); the yaml's w_guess is the real target's.
+    # An inaccurate prior biases r_est ~proportionally (no radar in these runs) and with it
+    # every range-keyed gate and the vertical arrival decomposition.
     if args.target_width is not None:
         params["estimation"]["w_guess"] = args.target_width
     return params
+
+
+def apply_param_overrides(params, items):
+    """--param k=v overrides, applied after the backend profile (dotted keys). The value is
+    inferred: true/false -> bool; a number -> the type the key already has in the profile (the
+    node refuses a parameter of another type); an array parameter (imu_bias, camera.intrinsics)
+    -> a list of numbers written [a, b, c]; anything else -> the raw text. {dotted key: value}."""
+    overrides = {}
+    for item in items:
+        key, _, raw = item.partition("=")
+        key, raw = key.strip(), raw.strip()
+        if not key or "=" not in item:
+            raise RuntimeError(f"--param expects key=value, got {item!r}")
+        node = params
+        parts = key.split(".")
+        for part in parts[:-1]:
+            node = node.setdefault(part, {})
+        existing = node.get(parts[-1])
+        if raw.startswith("[") or isinstance(existing, list):
+            # an array parameter: the node declares a list of numbers and refuses a string
+            try:
+                value = yaml.safe_load(raw)
+            except yaml.YAMLError:
+                value = None
+            if not (isinstance(value, list) and all(
+                    isinstance(entry, (int, float)) and not isinstance(entry, bool) for entry in value)):
+                raise RuntimeError(f"--param {key} expects a list of numbers, e.g. [0.1, 0, 0], got {raw!r}")
+        elif raw.lower() in ("true", "false"):
+            value = raw.lower() == "true"
+        elif isinstance(existing, float):
+            try:
+                value = float(raw)
+            except ValueError:
+                value = raw
+        elif isinstance(existing, int) and not isinstance(existing, bool):
+            try:
+                value = int(raw)
+            except ValueError:
+                try:
+                    value = float(raw)
+                except ValueError:
+                    value = raw
+        else:
+            try:
+                value = int(raw)
+            except ValueError:
+                try:
+                    value = float(raw)
+                except ValueError:
+                    value = raw
+        node[parts[-1]] = value
+        overrides[key] = value
+    return overrides
 
 
 def apply_bridge_profile(profile, launcher_mounted):
@@ -1257,42 +1324,17 @@ class InterceptMission:
         profile = yaml.safe_load(config_path.read_text())
         params = profile["interceptor_node_relative_imm_ukf"]["ros__parameters"]
         apply_interceptor_profile(params, self.args)
-        overrides = {}
-        for item in self.args.param:
-            key, _, raw = item.partition("=")
-            key, raw = key.strip(), raw.strip()
-            if not key or "=" not in item:
-                raise RuntimeError(f"--param expects key=value, got {item!r}")
-            node = params
-            parts = key.split(".")
-            for part in parts[:-1]:
-                node = node.setdefault(part, {})
-            existing = node.get(parts[-1])
-            if raw.lower() in ("true", "false"):
-                value = raw.lower() == "true"
-            elif isinstance(existing, float):
-                try:
-                    value = float(raw)
-                except ValueError:
-                    value = raw
-            elif isinstance(existing, int) and not isinstance(existing, bool):
-                try:
-                    value = int(raw)
-                except ValueError:
-                    try:
-                        value = float(raw)
-                    except ValueError:
-                        value = raw
-            else:
-                try:
-                    value = int(raw)
-                except ValueError:
-                    try:
-                        value = float(raw)
-                    except ValueError:
-                        value = raw
-            node[parts[-1]] = value
-            overrides[key] = value
+        overrides = apply_param_overrides(params, self.args.param)
+        if "guidance.backend" in overrides:
+            raise RuntimeError("--param guidance.backend is not supported: use --guidance-backend "
+                               "(the leso settings follow that flag, else the yaml's backend)")
+        camera = params.get("camera", {})
+        if camera.get("intrinsics") is None and (
+                camera.get("width_px"), camera.get("height_px"), camera.get("fov_deg")) != (
+                getattr(self.args, "img_w", SIM_IMAGE_PX[0]), getattr(self.args, "img_h", SIM_IMAGE_PX[1]),
+                float(getattr(self.args, "hfov", SIM_HFOV_DEG))):
+            log("WARNING: --param moved the node's camera away from the simulator's image and "
+                "FOV (--img-w/--img-h/--hfov): the node and the simulator now disagree")
         self.report.setdefault("configuration", {})["param_overrides"] = overrides
         profile_path = self.workdir / "interceptor_parameters.yaml"
         profile_path.write_text(yaml.safe_dump(profile))
@@ -2906,11 +2948,15 @@ def parse_arguments(argv=None):
                         help="override controller.terminal_speed_floor (m/s). Lower = slower\nkinetic pass with a proportionally tighter timing window; default keeps the yaml.")
     parser.add_argument("--param", action="append", default=[], metavar="K=V",
                         help="interceptor node parameter override (repeatable), applied after "
-                             "the backend profile, e.g. --param leso.wo=8 --param leso.N=5")
+                             "the backend profile, e.g. --param leso.wo=8 --param leso.N=5; "
+                             "an array is written [a, b, c]; the backend is chosen with "
+                             "--guidance-backend, not here")
     parser.add_argument("--guidance-backend", choices=("imm_ukf", "leso"), default=None,
-                        help="drone_interceptor guidance.backend A/B (default: yaml/imm_ukf)")
+                        help="drone_interceptor guidance.backend A/B (default: the profile "
+                             "yaml's backend, leso since 2026-12-07)")
     parser.add_argument("--target-width", type=float, default=None,
-                        help="override estimation.w_guess (m) with the target's effective\nvisual width; calibrate from close-range bbox*GT_range/focal. Default keeps the yaml.")
+                        help="override estimation.w_guess (m) with the target's effective\nvisual width; calibrate from close-range bbox*GT_range/focal. Default: the "
+                             "simulator balloon's width the mission writes (the yaml's is the real target's).")
     parser.add_argument("--rate-control-attenuation", action=argparse.BooleanOptionalAction,
                         default=False, help="body-rate attenuation (off for Betaflight SITL)")
     parser.add_argument("--pitch-aim", type=float, default=None,

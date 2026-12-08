@@ -129,11 +129,18 @@ LAUNCHER_PITCH_MISSION_MAX = 70.0
 # camera's intrinsics.
 SIM_IMAGE_PX = (1536, 960)
 SIM_HFOV_DEG = 72.0
-# The simulator balloon's effective visual width and the per-pixel image brake (px*m/s) tuned on
-# that camera: what every simulator flight runs with, whichever the backend - the yaml carries the
-# real machine's (w_guess 0.8, visual_speed_gain 2520), which must not reach a simulator flight.
+# The simulator balloon's effective visual width and the image brake tuned on that camera (px*m/s):
+# what every simulator flight runs with, whichever the backend - the yaml carries the real
+# machine's w_guess, which must not reach a simulator flight.
 SIM_TARGET_WIDTH_M = 1.3
 SIM_VISUAL_SPEED_GAIN = 2000.0
+# The same image brake in the node's camera- and target-independent form: the closing speed the
+# cap allows per metre of range ((m/s)/m) - SIM_VISUAL_SPEED_GAIN divided by (focal * width) on
+# the simulator camera for the balloon, written out so that it can be compared with the yaml's.
+# The node derives the per-pixel gain for the camera and target actually flown (slope x focal x
+# width), so the yaml carries this one value for the real machine as well (about 1552 px*m/s at
+# 1333 px and 0.8 m) instead of a hand-scaled number. The unit tests pin it to the formula.
+SIM_VISUAL_SPEED_SLOPE = 1.4554137179594566
 
 
 def apply_interceptor_profile(params, args):
@@ -263,8 +270,8 @@ def apply_interceptor_profile(params, args):
             # >= v_perp/r, so the stock 0.15 rad/s floor gate never engaged and
             # the image brake stalled the closure (5.48 m radial miss). The floor
             # gate and the 11 m/s floor are control values (the yaml carries the
-            # same ones); the per-pixel gain depends on the camera and is written
-            # for every backend below (SIM_VISUAL_SPEED_GAIN).
+            # same ones); the image brake is written for every backend below, as a
+            # slope the node turns into the per-pixel gain (SIM_VISUAL_SPEED_SLOPE).
             params["controller"]["terminal_speed_los_rate_threshold"] = 0.6
             params["controller"]["visual_speed_floor"] = 11.0
             # Respect the gimbal's MISSION window: the pitch-only camera cannot point
@@ -308,18 +315,20 @@ def apply_interceptor_profile(params, args):
             and leso_run):
         params.setdefault("controller", {})["standing_start"] = True
     # The simulator's own target and camera scale, for EVERY backend: the node's width
-    # lock and its per-pixel image brake do not depend on the guidance backend, and the
-    # yaml carries the real machine's values here (w_guess 0.8, visual_speed_gain 2520
-    # since the user's 2026-12-07 edit), which must not reach a simulator flight.
+    # lock and its image brake do not depend on the guidance backend, and the yaml carries
+    # the real machine's width here (w_guess 0.8 since the user's 2026-12-07 edit), which
+    # must not reach a simulator flight.
     # Width prior: FREEZE at the detector-equivalent size. The monocular w_est
     # converged 0.56..0.81 run to run (3x r_est scale error), which mistimed every
     # range-keyed gate. 1.3 m = bbox width x range / focal measured on a recording
     # (1.26-1.48 m over 6-70 m).
     params["estimation"]["freeze_width"] = True
     params["estimation"]["w_guess"] = SIM_TARGET_WIDTH_M
-    # Per-pixel image brake (px*m/s over the floor set above), calibrated on the
-    # simulator camera (SIM_IMAGE_PX at SIM_HFOV_DEG).
-    params["controller"]["visual_speed_gain"] = SIM_VISUAL_SPEED_GAIN
+    # Image brake over the floor set above, in the camera- and target-independent form: the
+    # node derives the per-pixel gain as slope x focal x width (SIM_VISUAL_SPEED_GAIN on the
+    # simulator camera for the balloon). The yaml carries the same slope; the per-pixel
+    # controller.visual_speed_gain is left alone - the node ignores it while the slope is set.
+    params["controller"]["visual_speed_slope"] = SIM_VISUAL_SPEED_SLOPE
     controller = params["controller"]
     controller["v_des"] = args.guidance_speed
     controller["v_pn_ref"] = min(args.guidance_speed, controller["v_pn_ref"])

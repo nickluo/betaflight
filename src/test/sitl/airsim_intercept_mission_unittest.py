@@ -1001,7 +1001,7 @@ class InterceptMissionTest(unittest.TestCase):
 
     def test_simulator_target_and_camera_scale_reach_every_backend(self):
         """The simulator's target width and per-pixel image brake do not depend on the guidance
-        backend, and the yaml carries the real machine's (w_guess 0.8, visual_speed_gain 2520):
+        backend, and the yaml carries the real machine's (w_guess 0.8):
         whatever the backend, a simulator flight runs on the simulator's own (2026-12-07 review:
         an imm_ukf run took the real target's width with the width frozen, i.e. a range locked at
         0.62 of the truth)."""
@@ -1013,12 +1013,19 @@ class InterceptMissionTest(unittest.TestCase):
         base = dict(guidance_speed=20.0, climb_speed=20.0, turn_cap_factor=.8, rate_control_attenuation=False,
                     max_tilt=None, terminal_floor=None, target_width=None, param=[])
         self.assertEqual((mission.SIM_TARGET_WIDTH_M, mission.SIM_VISUAL_SPEED_GAIN), (1.3, 2000.0))
+        # the image brake as the node's camera-independent slope: the calibration, bit-exactly,
+        # on the simulator camera for the balloon
+        focal_sim = (mission.SIM_IMAGE_PX[0] / 2.0) / math.tan(math.radians(mission.SIM_HFOV_DEG) / 2.0)
+        self.assertEqual(mission.SIM_VISUAL_SPEED_SLOPE * focal_sim * mission.SIM_TARGET_WIDTH_M,
+                         mission.SIM_VISUAL_SPEED_GAIN)
         for backend in ("imm_ukf", "leso", None):
             params = parameters()
             mission.apply_interceptor_profile(params, SimpleNamespace(**{**base, "guidance_backend": backend}))
             self.assertIs(params["estimation"]["freeze_width"], True, backend)
             self.assertEqual(params["estimation"]["w_guess"], 1.3, backend)
-            self.assertEqual(params["controller"]["visual_speed_gain"], 2000.0, backend)
+            self.assertEqual(params["controller"]["visual_speed_slope"], mission.SIM_VISUAL_SPEED_SLOPE, backend)
+            # the per-pixel form is the yaml's, untouched: the node ignores it while the slope is set
+            self.assertEqual(params["controller"]["visual_speed_gain"], 2520.0, backend)
         # --target-width still has the last word on the width
         params = parameters()
         mission.apply_interceptor_profile(params, SimpleNamespace(**{**base, "target_width": 1.0}))

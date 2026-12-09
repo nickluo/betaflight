@@ -4,7 +4,8 @@
 Deploys through a checked climb/transit corridor, verifies settled arrival,
 and cancels native flight tasks on every exit. The motion envelope holds only
 until the interceptor strikes the balloon; after that the balloon keeps flying
-its reference instead of the script exiting. Ground truth controls only this
+its reference instead of the script exiting (in the simulator's Burst contact
+mode it is parked where it burst, and the script only stays alive). Ground truth controls only this
 simulation target, never the interceptor's visual guidance.
 
 Run alongside the interception mission (airsim_intercept_mission.py); the two
@@ -39,10 +40,33 @@ ORBIT_ALTITUDE_INTEGRAL_MAX = 8.0
 MOTION_ENVELOPE_M = 2.0
 # Struck: the interceptor's hit is on either vehicle's collision record, or the interceptor came
 # this close to the balloon's origin. The hit is the event under test: it knocks the balloon off
-# its reference, which then flies back on. So from the strike on, the envelope and the collision
+# its reference, which then flies back on (or, in the simulator's Burst contact mode, bursts it). So
+# from the strike on, the envelope and the collision
 # check no longer apply (2026-12-04: hits that pushed the balloon 2.3 m off its orbit raised
 # "balloon left motion envelope", the script exited and the mission could not fly its return).
 STRIKE_RADIUS_M = 3.0
+# How the simulator's engine answers the strike: FastPhysicsEngine.SoftTarget.ContactMode in its
+# settings. "Burst": the envelope bursts at the first contact and the engine parks the balloon (twist
+# zero, kinematics locked), the plugin hides it and publishes the burst as the balloon's own collision
+# with the interceptor. This script then only keeps the process alive until the mission stops it; the
+# next flight's reset brings the balloon back. "Impulse" and "Push": the balloon survives, is thrown
+# or shoved, and flies back onto its reference as before.
+# A strike is counted from proximity (STRIKE_RADIUS_M) or from a collision record, a moment before
+# the contact: in Burst mode the balloon keeps flying its reference until the engine's record confirms
+# the burst, for at most this long after the strike was counted.
+BURST_RECORD_WAIT_S = 1.0
+
+
+def burst_mode_from_settings(settings):
+    """Whether the simulator's engine answers the strike by bursting the envelope (contact mode
+    "Burst", see above). Read from the settings the simulator reports, so it is the mode in force."""
+    try:
+        contact_mode = settings.get("FastPhysicsEngine", {}).get("SoftTarget", {}).get("ContactMode", "Impulse")
+    except AttributeError:        # not the structure the simulator documents: no mode to rely on
+        return False
+    # The engine skips blanks around the name - these four and no others (not Python's strip(), which
+    # also takes non-breaking and other Unicode spaces): the two must read the same mode.
+    return str(contact_mode).strip(" \t\r\n").lower() == "burst"
 
 
 def validate_motion(motion, radius, speed):
@@ -147,7 +171,15 @@ class BalloonTarget:
         self.spawn_offset = (world.x_val - local.x_val, world.y_val - local.y_val,
                              world.z_val - local.z_val)
         self.local_standoff = tuple(p - o for p, o in zip(self.standoff, self.spawn_offset))
-        settings = json.loads(self.client.getSettingsString())
+        try:
+            settings = json.loads(self.client.getSettingsString())
+            if not isinstance(settings, dict):
+                raise ValueError(f"expected a JSON object, got {type(settings).__name__}")
+        except Exception:  # noqa: BLE001 - the settings only say how the strike is answered
+            print(f"[balloon] could not read the simulator's settings ({sys.exc_info()[1]}); assuming the "
+                  f"balloon survives the strike", flush=True)
+            settings = {}
+        self.burst_mode = burst_mode_from_settings(settings)
         origin = settings.get("OriginGeopoint", {})
         self.geo_origin = airsim.GeoPoint()
         self.geo_origin.latitude = origin.get("Latitude", 47.641468)
@@ -250,9 +282,27 @@ class BalloonTarget:
         print(f"[balloon] checked orbit: center={self.standoff}, "
               f"radius={self.args.orbit_radius:.2f} m, speed={self.args.orbit_speed:.2f} m/s", flush=True)
 
-    def command_velocity(self, velocity, duration=.2):
+    def burst_confirmed(self, struck_at, elapsed=None):
+        """The simulator's engine burst the balloon (its record names the interceptor): say so, and from
+        here on only keep this process alive until the mission stops it (a balloon script that exits is
+        the mission's error)."""
+        p = self.vehicle_position(TARGET_NAME)
+        print(f"[balloon] balloon burst: struck at t={struck_at:5.1f}s, the simulator parked it at {p}; "
+              f"no return to the reference, the next flight's reset brings it back", flush=True)
+        # --duration (a hand run's time limit) still applies against the full elapsed time of hold_orbit
+        now_elapsed = struck_at if elapsed is None else elapsed
+        end = time.monotonic() + max(self.args.duration - now_elapsed, 0.0) if self.args.duration > 0 else None
+        while not self.stop.is_set() and (end is None or time.monotonic() < end): # stay alive for the mission
+            time.sleep(.1)
+        return True
+
+    def command_velocity(self, velocity, duration=.2, required=True):
+        """Fly the balloon at `velocity` for `duration` seconds (the call returns when the goal expires).
+        `required` False is for the moment a burst may be arriving: the engine parks the balloon before
+        the simulator publishes the record, and a goal refused by a parked balloon is that, not an error -
+        the next pass of the loop reads the record."""
         if not self.client.moveByVelocityAsync(
-                *velocity, duration=duration, vehicle_name=TARGET_NAME).get():
+                *velocity, duration=duration, vehicle_name=TARGET_NAME).get() and required:
             raise RuntimeError("balloon velocity command failed/cancelled")
 
     def fly_leg(self, goal):
@@ -318,9 +368,9 @@ class BalloonTarget:
         The hit is read from both vehicles: AirSim keeps only each vehicle's latest collision,
         so a balloon that is knocked into something else within one loop period still counts
         through the interceptor's own record (which lasts until the interceptor touches
-        something else)."""
-        if (collision.has_collided and collision.time_stamp > self.flight_timestamp
-                and collision.object_name == INTERCEPTOR_NAME):
+        something else). In the simulator's Burst contact mode the balloon's record is the
+        engine's own publication of the burst (struck_on_record())."""
+        if self.struck_on_record(collision):
             return True
         own = self.client.simGetCollisionInfo(vehicle_name=INTERCEPTOR_NAME)
         if (own.has_collided and own.time_stamp > self.flight_timestamp
@@ -328,11 +378,19 @@ class BalloonTarget:
             return True
         return math.dist(pos, self.vehicle_position(INTERCEPTOR_NAME)) <= STRIKE_RADIUS_M
 
+    def struck_on_record(self, collision):
+        """The balloon's own collision record names the interceptor since this flight began. The
+        simulator's engine publishes the burst of the Burst contact mode as exactly this record, so
+        it is the proof of a burst; a record from before this flight is not a hit."""
+        return bool(collision.has_collided and collision.time_stamp > self.flight_timestamp
+                    and collision.object_name == INTERCEPTOR_NAME)
+
     def hold_orbit(self):
         """Track a stationary point or a time-based circular position/velocity reference.
 
         The motion envelope holds until the interceptor strikes the balloon (see
-        STRIKE_RADIUS_M); afterwards the balloon keeps tracking the same reference."""
+        STRIKE_RADIUS_M); afterwards the balloon keeps tracking the same reference - except in the
+        simulator's Burst contact mode, where the burst parks it and the loop only waits for the mission."""
         if self.args.motion == "orbit":
             entry, _ = orbit_reference(self.standoff, self.args.orbit_radius,
                                         self.args.orbit_speed, 0)
@@ -343,6 +401,7 @@ class BalloonTarget:
         altitude_integral = 0.0
         ready_since, ready = None, False
         struck, struck_at, struck_peak = False, None, 0.0
+        burst_wait_until = None         # Burst mode: a strike was counted; its record may still come until then
         first_position = self.vehicle_position(TARGET_NAME)
         next_log = 0.0
         while not self.stop.is_set():
@@ -365,10 +424,31 @@ class BalloonTarget:
                 stable = math.dist(pos, goal) < 1 and speed < .25
             collision = self.client.simGetCollisionInfo(vehicle_name=TARGET_NAME)
             offset = math.dist(pos, goal)
+            # The balloon's own record naming the interceptor is the simulator's publication of a burst.
+            # AirSim hands a record out only once, so the loop goes by this snapshot, not by a second read.
+            on_record = self.struck_on_record(collision)
             if not struck and self.struck_by_interceptor(collision, pos):
                 struck, struck_at, struck_peak = True, elapsed, offset
                 print(f"[balloon] struck by the interceptor at t={elapsed:5.1f}s position={pos}; "
                       f"the {MOTION_ENVELOPE_M:.0f} m motion envelope no longer applies", flush=True)
+                if self.burst_mode:
+                    # The strike is usually counted from proximity a moment before the contact, and a
+                    # balloon standing still proves nothing (a hovering balloon the interceptor merely
+                    # passed is counted as struck too): the engine's record is the proof of the burst.
+                    burst_wait_until = time.monotonic() + BURST_RECORD_WAIT_S
+            if self.burst_mode and on_record:
+                # The record: the strike itself, or one that came after a wait that ran out on an
+                # earlier pass (struck_at can be None if the balloon returned within 1 s, so fall back to elapsed).
+                self.burst_confirmed(struck_at if (burst_wait_until is not None and struck_at is not None) else elapsed,
+                                     elapsed=elapsed)
+                return
+            if burst_wait_until is not None and time.monotonic() >= burst_wait_until:
+                # The strike was counted from proximity and nothing burst the balloon (a pass within
+                # STRIKE_RADIUS_M that touched nothing, or an engine without the contact modes): from
+                # here on it is a strike as in the other modes. The balloon kept flying meanwhile.
+                burst_wait_until = None
+                print("[balloon] the settings say Burst but the simulator reported no burst; flying it as after any strike",
+                      flush=True)
             if struck:
                 struck_peak = max(struck_peak, offset)
                 if struck_at is not None and struck_peak > MOTION_ENVELOPE_M and offset <= 1:
@@ -414,7 +494,7 @@ class BalloonTarget:
             magnitude = math.hypot(*command)
             if magnitude > limit:
                 command = tuple(v * limit / magnitude for v in command)
-            self.command_velocity(command, duration=.1)
+            self.command_velocity(command, duration=.1, required=burst_wait_until is None)
             if elapsed >= next_log:
                 drone = self.vehicle_position(INTERCEPTOR_NAME)
                 rel = (pos[0] - drone[0], pos[1] - drone[1], pos[2] - drone[2])

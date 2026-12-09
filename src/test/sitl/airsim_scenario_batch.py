@@ -202,17 +202,35 @@ def closing(row):
     return sum((t - c) * (vt - vc) for t, c, vt, vc in zip(row[7:10], row[1:4], row[10:13], row[4:7])) < 0.0
 
 
+# The strike in the truth, between two samples: the simulator's answer to it. The balloon's velocity
+# changes by more than STRIKE_BALLOON_JUMP_M_S (thrown in Impulse, shoved in Push, parked where it
+# burst in Burst); nothing else moves it that fast. The interceptor's SPEED falling by more than
+# STRIKE_SPEED_DROP_M_S is the fallback, for a balloon that stood still and so shows no change.
+# Skip pairs further apart than max(STRIKE_MAX_DT_S, 2.4 * median_dt) so a recorder hiccup during a
+# braking pass is not mistaken for a strike while lower --truth-hz rates still work.
+STRIKE_BALLOON_JUMP_M_S = 2.0
+STRIKE_SPEED_DROP_M_S = 3.0
+STRIKE_MAX_DT_S = 0.06
+
+
 def pre_strike_pass(truth, start, end):
     """The pass as it would have been without the strike, from the truth inside [start, end].
 
-    Every hit ends with the interceptor striking the balloon. While the simulator answered the
-    strike with an impulse (until 2026-12-07), the recorded minimum distance lay after it and
-    described the collision response: the strike was found from the interceptor's speed dropping by
-    more than 3 m/s between two samples (from the first sample within 5 m up to 1 s past the
-    minimum) and the last sample before it was carried straight on. The simulator now gives no
-    impulse: the pass is free and its minimum lies between two samples, so the last sample on the
-    way in is carried on to the interpolated closest approach. Either way the result is the
-    closest approach of the free pass.
+    Every hit ends with the interceptor striking the balloon, and the simulator answers the
+    strike with a finite-mass exchange (FastPhysicsEngine.SoftTarget.ContactMode in its settings,
+    2026-12-08), so the recorded minimum distance lies after it and describes the collision
+    response. The strike is the first sample, from the first one within 5 m up to one past the
+    minimum (the pair is closing until the strike, so the strike lies at most one sample past
+    it: a pushed pair separates straight from the contact), at which the balloon's velocity
+    changed by more than 2 m/s since the sample before, or else at which the interceptor's speed
+    fell by more than 3 m/s. The balloon comes first because the interceptor's speed loss depends
+    on the geometry: an oblique hit (the user scenario's crossing balloon) or the Burst mode costs
+    it under 3 m/s, so the speed rule alone missed the strike (strike=False) and fell back to the
+    closest/last-closing post-exchange sample (2026-12-09: 0.74-0.84 m where the pass had come
+    within 0.29-0.44 m).
+    The last sample before the strike is carried straight on. Without such a sample (a miss, a
+    graze) the last sample on the way in is carried on to the interpolated closest approach.
+    Either way the result is the closest approach of the free pass.
 
     -> None, or dict(strike, closest_m, miss_m, up_m, cross_m, t_closest):
        up positive = interceptor below the target; cross = where the target is relative to the
@@ -222,13 +240,18 @@ def pre_strike_pass(truth, start, end):
     win = [row for row in truth if start <= row[0] <= end and all(math.isfinite(v) for v in row[1:])]
     if len(win) < 5:
         return None
+    dts = sorted(win[k][0] - win[k - 1][0] for k in range(1, len(win)) if win[k][0] > win[k - 1][0])
+    max_dt = max(STRIKE_MAX_DT_S, 2.4 * dts[len(dts) // 2]) if dts else STRIKE_MAX_DT_S
     dist = [math.dist(row[7:10], row[1:4]) for row in win]
     j = min(range(len(win)), key=lambda i: dist[i])
     speed = [math.sqrt(sum(v * v for v in row[4:7])) for row in win]
     strike = None
     near = [i for i, d in enumerate(dist) if d < 5.0]
-    for i in (range(near[0] + 1, min(len(win) - 1, j + 40) + 1) if near else ()):
-        if speed[i] - speed[i - 1] < -3.0:
+    for i in (range(near[0] + 1, min(len(win) - 1, j + 1) + 1) if near else ()):
+        if win[i][0] - win[i - 1][0] > max_dt:
+            continue
+        thrown = math.dist(win[i][10:13], win[i - 1][10:13]) > STRIKE_BALLOON_JUMP_M_S
+        if thrown or speed[i] - speed[i - 1] < -STRIKE_SPEED_DROP_M_S:
             strike = i
             break
     if strike is None:
@@ -368,6 +391,8 @@ def analyze_flight(flight_dir, scenario, config=None):
         boost_end_s=float(boost.group(1)) if boost else None,
         boost_end_reason=boost.group(2).strip() if boost else None,
         balloon_struck=("struck by the interceptor" in balloon_log) if balloon_log is not None else None,
+        # contact mode "Burst": the balloon script reported that the simulator burst and parked the balloon
+        balloon_burst=("balloon burst" in balloon_log) if balloon_log is not None else None,
         balloon_max_offset_m=float(back.group(2)) if back else None,
         balloon_recovered_s=float(back.group(1)) if back else None,
         balloon_exited=("balloon script has exited" in console
@@ -598,14 +623,18 @@ def render_summary(meta, flights, stats, verdicts, criteria):
             notes.append(f"气球偏离机头 {f['handover_bearing_deg']:+.1f}°")
         if f.get("takeoff_offset_m") is not None and f["takeoff_offset_m"] > TAKEOFF_TOLERANCE_M:
             notes.append(f"起飞点偏离配置 {f['takeoff_offset_m']:.1f} m")
-        if f.get("balloon_struck"):
+        if f.get("balloon_burst"):
+            notes.append("气球被撞破(仿真器停在撞点，下次复位恢复)")
+        elif f.get("balloon_struck"):
             note = "气球被撞(日志里没有飞回参考的记录)"
             if f["balloon_max_offset_m"]:
                 note = f"气球被撞离轨道 {f['balloon_max_offset_m']:.1f} m"
                 if f.get("balloon_recovered_s") is not None:
                     note += f",{f['balloon_recovered_s']:.1f} s 飞回参考"
             notes.append(note)
-        if f["pass"] and f["pass"]["strike"]:
+        # The truth shows the simulator's answer to the strike (the balloon's velocity changes, or the
+        # interceptor's speed falls), in every mode; the burst line is the further source.
+        if (f["pass"] and f["pass"]["strike"]) or f.get("balloon_burst"):
             notes.append("有碰撞")
         problem = flight_problem(f)
         if problem:

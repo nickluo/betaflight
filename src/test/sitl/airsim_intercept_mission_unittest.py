@@ -1888,6 +1888,9 @@ class InterceptMissionTest(unittest.TestCase):
             has_collided=False, time_stamp=0)
         target.client.isApiControlEnabled.side_effect = [True, False]
         target.client.simGetGroundTruthKinematics.return_value = airsim.KinematicsState()
+        # The constructor reads the simulator's contact mode (Burst changes what a strike does; the
+        # burst handling itself is airsim_balloon_target_unittest): these flights are the other modes.
+        target.burst_mode = False
         return target
 
     def test_balloon_rpc_task_errors_are_not_discarded_by_join(self):

@@ -43,6 +43,29 @@ def straight_pass(offset_y=0.0, below=0.5, speed=20.0, target_speed=5.0, t_close
     return truth_rows(samples)
 
 
+def struck_pass(loss, thrown, freeze_target=False, later_drop=0.0, target_speed=5.0, throw_after=0):
+    """The geometry test's pass (straight_pass(offset_y=0.4, below=0.5)) with a strike at the first
+    sample with the interceptor 1.25 m short of the target: the interceptor keeps its heading and
+    loses `loss` of speed, the target's velocity changes by `thrown` `throw_after` samples after
+    the strike sample (and, with `freeze_target`, its position freezes from then on), and
+    `later_drop` more speed goes 0.4 s after the strike, as a post-strike manoeuvre would."""
+    out = list(straight_pass(offset_y=0.4, below=0.5, target_speed=target_speed))
+    cut = next(i for i, r in enumerate(out) if r[1] >= -1.25)
+    out, c_vel = out[:cut + 1], [20.0 - loss, 0.0, 0.0]
+    c_pos, t_pos = list(out[-1][1:4]), list(out[-1][7:10])
+    t_vel = [target_speed, 0.0, 0.0]
+    for k in range(1, 41):
+        c_pos = [p + v * 0.025 for p, v in zip(c_pos, c_vel)]
+        if k == throw_after + 1:
+            t_vel = [target_speed + thrown[0], thrown[1], thrown[2]]
+        if not (freeze_target and k > throw_after):
+            t_pos = [p + v * 0.025 for p, v in zip(t_pos, t_vel)]
+        out.append((out[-1][0] + 0.025, *c_pos, *c_vel, *t_pos, *t_vel))
+        if k == 16:
+            c_vel = [c_vel[0] - later_drop, 0.0, 0.0]
+    return out
+
+
 def child_start_time(proc):
     return batch.process_start_time(proc.pid) or 0.0
 
@@ -119,12 +142,110 @@ class ScenarioBatchTest(unittest.TestCase):
         self.assertAlmostEqual(result["miss_m"], math.hypot(0.4, 0.5), places=2)
         self.assertAlmostEqual(result["up_m"], 0.5, places=2)
 
+    def test_an_oblique_hit_is_found_from_the_balloon_not_from_a_later_speed_drop(self):
+        # The user scenario's crossing balloon: the interceptor's path meets the balloon at about
+        # 40 degrees, so the exchange costs it under 3 m/s of speed; the speed rule alone missed
+        # the strike (strike=False) and fell back to the post-exchange sample (2026-12-09:
+        # 0.74-0.84 m instead of 0.29-0.44 m), or picked a later manoeuvre drop when present.
+        rows = struck_pass(loss=2.9, thrown=(3.0, 0.0, 0.0), later_drop=6.0)
+        result = batch.pre_strike_pass(rows, 100.0, 110.0)
+        self.assertTrue(result["strike"])
+        self.assertAlmostEqual(result["miss_m"], math.hypot(0.4, 0.5), places=2)
+        self.assertAlmostEqual(result["up_m"], 0.5, places=2)
+
+    def test_a_burst_is_found_from_the_balloon_stopping(self):
+        # Burst mode: about 2 m/s of speed, and the balloon is parked where it burst.
+        rows = struck_pass(loss=2.2, thrown=(-5.0, 0.0, 0.0), freeze_target=True)
+        result = batch.pre_strike_pass(rows, 100.0, 110.0)
+        self.assertTrue(result["strike"])
+        self.assertAlmostEqual(result["miss_m"], math.hypot(0.4, 0.5), places=2)
+        self.assertAlmostEqual(result["cross_m"], -0.4, places=2)
+
+    def test_a_balloon_that_changes_velocity_after_the_closest_approach_is_not_the_strike(self):
+        # A burst on a balloon that stood still (no change at the strike, 2.2 m/s of speed lost),
+        # and then some later jolt of the balloon: that is after the pass, not the strike, and
+        # the sample before it must not be scored as the pass.
+        rows = struck_pass(loss=2.2, thrown=(3.0, 0.0, 0.0), target_speed=0.0, throw_after=4)
+        result = batch.pre_strike_pass(rows, 100.0, 110.0)
+        self.assertFalse(result["strike"])
+        self.assertAlmostEqual(result["miss_m"], math.hypot(0.4, 0.5), places=2)
+
+    def test_a_strike_on_the_sample_right_after_the_closest_approach_is_still_the_strike(self):
+        # The balloon is thrown off faster than the interceptor flies, so the pair is no longer
+        # closing on the first sample after the strike. A strike may lie one sample past the
+        # recorded minimum (the pair separates straight from the contact): it must be searched.
+        rows = struck_pass(loss=2.9, thrown=(20.0, 0.0, 0.0))
+        pre = batch.pre_strike_pass(rows, 100.0, 110.0)
+        self.assertTrue(pre["strike"])
+        self.assertAlmostEqual(pre["miss_m"], math.hypot(0.4, 0.5), places=2)
+
+    def test_a_graze_leaves_the_pass_free(self):
+        # A throw of exactly the threshold and under 3 m/s of speed lost: neither signature, as
+        # for a miss.
+        rows = struck_pass(loss=1.0, thrown=(2.0, 0.0, 0.0))
+        result = batch.pre_strike_pass(rows, 100.0, 110.0)
+        self.assertFalse(result["strike"])
+        self.assertAlmostEqual(result["miss_m"], math.hypot(0.4, 0.5), places=2)
+
+    def test_a_crossing_target_velocity_enters_the_carried_miss(self):
+        # Interceptor +x at 20 m/s, 0.4 m beside +x; target +y at 5 m/s, 0.5 m above, abreast at
+        # t = 102.5 s; strike 1.5 m short of the crossing (t = 102.425 s). Ignoring the target's
+        # velocity gives ~0.92 m; carrying the true relative velocity gives ~0.633 m.
+        t_cross = 102.5
+        rows = []
+        t = 100.0
+        while t <= 102.425 + 1e-9:
+            rows.append((t, 20.0 * (t - t_cross), 0.4, -50.0, 20.0, 0.0, 0.0,
+                         0.0, 5.0 * (t - t_cross), -50.5, 0.0, 5.0, 0.0))
+            t += 0.025
+        c_pos, t_pos = list(rows[-1][1:4]), list(rows[-1][7:10])
+        c_vel, t_vel = [17.1, 0.0, 0.0], [3.0, 5.0, 0.0]   # < 3 m/s speed loss, > 2 m/s balloon jump
+        for _ in range(40):
+            c_pos = [p + v * 0.025 for p, v in zip(c_pos, c_vel)]
+            t_pos = [p + v * 0.025 for p, v in zip(t_pos, t_vel)]
+            rows.append((rows[-1][0] + 0.025, *c_pos, *c_vel, *t_pos, *t_vel))
+        result = batch.pre_strike_pass(rows, 100.0, 110.0)
+        self.assertTrue(result["strike"])
+        expected = math.sqrt((-20.0 * (2.0 / 425.0)) ** 2 + (-0.4 + 5.0 * (2.0 / 425.0)) ** 2 + 0.25)
+        self.assertAlmostEqual(result["miss_m"], expected, places=3)
+
+    def test_a_recorder_gap_inside_5m_is_not_mistaken_for_a_strike(self):
+        # Braking pass (15 m/s^2) with a 0.25 s recorder gap inside 5 m: speed falls > 3 m/s across
+        # the gap, but samples spaced more than STRIKE_MAX_DT_S apart are not a single-step strike.
+        rows = []
+        x, v = -6.0, 22.0
+        t = 100.0
+        while t <= 102.5:
+            rows.append((t, x, 0.4, -50.0, v, 0.0, 0.0, 0.0, 0.0, -50.5, 0.0, 0.0, 0.0))
+            dt = 0.25 if -2.5 <= x <= -1.5 else 0.025
+            x += v * dt - 0.5 * 15.0 * dt * dt
+            v = max(v - 15.0 * dt, 5.0)
+            t += dt
+        result = batch.pre_strike_pass(rows, 99.0, 105.0)
+        self.assertFalse(result["strike"])
+
+    def test_a_low_truth_rate_still_detects_the_strike(self):
+        # 10 Hz truth recording (dt = 0.10 s > 0.06 s): the gap guard scales with median_dt so a
+        # real strike at lower --truth-hz is still detected.
+        rows = straight_pass(offset_y=0.4, below=0.5, target_speed=5.0, dt=0.10)
+        cut = next(i for i, r in enumerate(rows) if r[1] >= -1.25)
+        rows = rows[:cut + 1]
+        c_pos, t_pos = list(rows[-1][1:4]), list(rows[-1][7:10])
+        c_vel, t_vel = [17.1, 0.0, 0.0], [8.0, 0.0, 0.0]
+        for _ in range(10):
+            c_pos = [p + v * 0.10 for p, v in zip(c_pos, c_vel)]
+            t_pos = [p + v * 0.10 for p, v in zip(t_pos, t_vel)]
+            rows.append((rows[-1][0] + 0.10, *c_pos, *c_vel, *t_pos, *t_vel))
+        result = batch.pre_strike_pass(rows, 100.0, 110.0)
+        self.assertTrue(result["strike"])
+        self.assertAlmostEqual(result["miss_m"], math.hypot(0.4, 0.5), places=2)
+
     def test_a_free_pass_whose_closest_approach_falls_between_samples_is_interpolated(self):
-        """Since 2026-12-07 the simulator gives no impulse at the strike: there is no speed drop to
-        find, and the recorded minimum is a sample up to half a sample interval away from the true
-        closest approach. The last closing sample is carried on instead (here: the pass of the
-        geometry test, 0.4 m beside and 0.5 m below the target, with its closest approach half a
-        sample off the 40 Hz grid)."""
+        """A strike without a speed drop the rule can see (the simulator's Burst contact mode takes
+        about 2 m/s; a free pass the same): there is no drop to find, and the recorded minimum is
+        a sample up to half a sample interval away from the true closest approach. The last
+        closing sample is carried on instead (here: the pass of the geometry test, 0.4 m beside
+        and 0.5 m below the target, with its closest approach half a sample off the 40 Hz grid)."""
         rows = straight_pass(offset_y=0.4, t_closest=102.5 + 0.0125)
         sampled = min(math.dist(r[7:10], r[1:4]) for r in rows)
         self.assertGreater(sampled, 0.66)                                  # hypot(0.25, 0.4, 0.5): overstated
@@ -266,6 +387,9 @@ class ScenarioBatchTest(unittest.TestCase):
                 text += "[balloon] struck by the interceptor at t= 31.2s position=(1, 2, 3)\n"
             if balloon == "knocked":
                 text += "[balloon] back on the orbit reference 4.0 s after the strike (largest offset 6.1 m)\n"
+            elif balloon == "burst":               # contact mode Burst: no return, the balloon is parked
+                text += ("[balloon] balloon burst: struck at t= 31.2s, the simulator parked it at (1, 2, 3); "
+                         "no return to the reference, the next flight's reset brings it back\n")
             (flight / "mission" / "balloon.log").write_text(text)
         (flight / "console.log").write_text(
             "[mission 12:00:01] bridge emitted MISSION after simulated AUX4 pulse\n"
@@ -299,6 +423,52 @@ class ScenarioBatchTest(unittest.TestCase):
         self.assertFalse(f["balloon_exited"] or f["physics_diverged"] or f["timed_out"])
         self.assertAlmostEqual(f["pass"]["miss_m"], 0.5, places=4)
         self.assertIsNone(batch.flight_problem(f))
+
+    def test_burst_note(self):
+        """Contact mode "Burst" (2026-12-08): the balloon script reports the burst instead of a return to
+        the reference; the flight is a normal completion either way."""
+        scenario = batch.SCENARIOS["acceptance"]
+        meta = dict(scenarios=["acceptance"], repeats=1,
+                    started=batch.time.mktime((2026, 12, 8, 16, 0, 0, 0, 0, -1)), duration_s=140, config="c",
+                    host="h", rpc_port=1, out="/tmp/x", events=False)
+        with tempfile.TemporaryDirectory() as directory:
+            f = batch.analyze_flight(self.make_flight(directory, "acceptance_r1", scenario, balloon="burst"), scenario)
+            g = batch.analyze_flight(self.make_flight(directory, "acceptance_r2", scenario), scenario)
+            results, text = batch.summarize(meta, [f, g], batch.Criteria())
+        self.assertTrue(f["balloon_struck"] and f["balloon_burst"])
+        self.assertIsNone(f["balloon_max_offset_m"])
+        self.assertIsNone(batch.flight_problem(f))
+        self.assertTrue(g["balloon_struck"] and not g["balloon_burst"])
+        self.assertEqual(text.count("气球被撞破"), 1)
+        self.assertEqual(text.count("气球被撞离轨道 6.1 m,4.0 s 飞回参考"), 1)   # the ordinary flight keeps its notes
+        self.assertEqual(text.count("有碰撞"), 1)        # the burst flight, by its burst line
+        self.assertNotIn("None", text)
+        # The burst comes from the engine's contact, so the flight counts as a strike although
+        # Burst takes only about 2 m/s (less than the truth rule's 3 m/s drop: a free pass here).
+        self.assertFalse(f["pass"]["strike"])
+        self.assertIn("有碰撞", text)
+
+    def test_the_burst_note_wins_over_an_earlier_near_miss(self):
+        """Burst mode, a pass within the strike radius that touched nothing (the script flies on and may
+        log a return to the reference), then the real burst: the flight ended in a burst."""
+        scenario = batch.SCENARIOS["acceptance"]
+        meta = dict(scenarios=["acceptance"], repeats=1,
+                    started=batch.time.mktime((2026, 12, 9, 16, 0, 0, 0, 0, -1)), duration_s=140, config="c",
+                    host="h", rpc_port=1, out="/tmp/x", events=False)
+        with tempfile.TemporaryDirectory() as directory:
+            flight = self.make_flight(directory, "acceptance_r1", scenario, balloon="burst")
+            (flight / "mission" / "balloon.log").write_text(
+                "[balloon] t=  5.0s pos=(1, 2, 3)\n"
+                "[balloon] struck by the interceptor at t= 30.0s position=(1, 2, 3)\n"
+                "[balloon] back on the orbit reference 4.0 s after the strike (largest offset 6.1 m)\n"
+                "[balloon] struck by the interceptor at t= 31.2s position=(1, 2, 3)\n"
+                "[balloon] balloon burst: struck at t= 31.2s, the simulator parked it at (1, 2, 3); "
+                "no return to the reference, the next flight's reset brings it back\n")
+            f = batch.analyze_flight(flight, scenario)
+            results, text = batch.summarize(meta, [f], batch.Criteria())
+        self.assertTrue(f["balloon_burst"] and f["balloon_max_offset_m"])
+        self.assertIn("气球被撞破", text)
+        self.assertNotIn("飞回参考", text)
 
     def test_launch_verdicts(self):
         launcher, hover = batch.SCENARIOS["acceptance"], batch.SCENARIOS["hover"]

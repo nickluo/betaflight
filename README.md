@@ -395,7 +395,7 @@ Offline regressions, in the same sourced ROS environment:
 cd src/test/sitl
 /usr/bin/python3 -m unittest airsim_intercept_mission_unittest \
     airsim_launcher_unittest airsim_control_test_unittest airsim_rescue_test_unittest \
-    airsim_scenario_batch_unittest sitl_joystick_test
+    airsim_scenario_batch_unittest airsim_balloon_target_unittest sitl_joystick_test
 ```
 
 Offline regressions cover strict hit/return scoring, measured speed
@@ -790,29 +790,130 @@ code: 0 every scenario passed, 1 at least one failed, 2 the batch did not
 complete or could not be judged.
 
 Once the interceptor has struck the balloon the balloon script no longer
-enforces its 2 m motion envelope (the hit is the event under test); the
-balloon flies back onto its reference and the script logs the largest offset.
-If the balloon script dies for another reason after the engagement, the
-mission still flies its return and reports the exit as the run's error.
+enforces its 2 m motion envelope (the hit is the event under test); in the
+`Impulse` and `Push` contact modes the balloon flies back onto its reference
+and the script logs the largest offset, in `Burst` it is parked where it
+burst (below). If the balloon script dies for another reason after the
+engagement, the mission still flies its return and reports the exit as the
+run's error.
 
-The strike itself is a finite-mass exchange since 2026-12-07 (cosys_airsim
-`FastPhysicsEngine::applySoftTargetContacts`): the balloon answers as a light
-free body, so the interceptor keeps about 95 % of its closing speed (about
-1 m/s lost at 20 m/s; over the 15 strikes of a batch the truth speed changed
-by 0.6-2.3 m/s across the closest sample, against -0.4..1.4 m/s with no
-contact at all) and takes a turn of at most a few rad/s (58-313 deg/s within
-0.5 s of the pass). The balloon is thrown off at about 6 m/s and its own
-controller flies it back (2.2-5.0 m off, back within 2.7-3.4 s). Earlier that
-day every hit was answered like a wall: 7-15 m/s lost and thousands of deg/s
-of spin, after which the craft fell 8-46 m (in 6 of 35 strikes to the
-ground). The exchange is evaluated from the two vehicles' kinematic states
-at 800 Hz, not from UE contacts, and the pawns ignore each other in their
-sweeps, so the per-flight `有碰撞` note is no longer expected; a hit is
-still scored from the truth (closest approach) and the balloon script's
-proximity check, and the pre-strike miss is the recorded closest approach.
-The strength is tunable without a rebuild (`EffectiveMass` 0.1 kg,
-`BalloonShare` 0.3, `ArmScale` 0.1 by default) under `FastPhysicsEngine` /
-`SoftTarget` in the simulator's settings file. A diverged simulator is
+The strike itself is a finite-mass exchange (cosys_airsim
+`FastPhysicsEngine::applySoftTargetContacts`, 2026-12-07; strengthened
+2026-12-08 after the first version, 0.1 kg, read as a pass straight through
+the balloon), evaluated from the two vehicles' kinematic states at 800 Hz,
+not from UE contacts; the pawns ignore each other in their sweeps. Since
+2026-12-08 it has three contact modes, chosen by
+`FastPhysicsEngine.SoftTarget.ContactMode` in the simulator's settings file:
+
+- `Impulse`: one exchange per encounter. The balloon answers as a free body
+  of 1 kg, so the interceptor loses a third of its closing speed on a head-on
+  hit (20 -> 13.3 m/s), 16-24 % of its speed on the oblique hits (the user
+  scenario's balloon crosses at 5 m/s), and takes a turn capped at 8 rad/s
+  (458 deg/s); the balloon is thrown off at 0.8 of the momentum-consistent
+  speed, and the interceptor, still faster, stays inside the envelope and
+  leaves it 0.1-0.6 s later.
+- `Push`: the same first exchange, then another on every physics step on
+  which the interceptor is still closing on the balloon. The balloon takes
+  the consistent share (13.3 m/s after a centred 20 m/s strike) and the
+  interceptor shoves it along for as long as it keeps closing: 0.03-0.4 s in
+  flight, then the pair slides apart (a strike off the axis tilts the contact
+  normal) or the interceptor drops below the balloon. Balloon 5-21 m off,
+  back within 3.5-8 s. The interceptor does not pass through the balloon, so
+  its closest approach is the contact distance, 0.7-1.0 m: the mission
+  script's 1.0 m hit distance leaves little margin, and a Push strike that
+  meets the balloon off centre can be logged as a miss.
+- `Burst`: one exchange through `BurstMass` (0.2 kg, so the interceptor keeps
+  about 90 % of its speed), then the balloon is gone. The engine parks it
+  (motionless, kinematics locked), the simulator hides it, throws 14 pieces
+  of its own material and keeps the burst in the balloon's collision record
+  for any reader; the balloon script logs `balloon burst: struck at t=...`
+  and only stays alive until the mission stops it. The balloon does not come
+  back onto its orbit: the next reset brings it back (every mission starts
+  with one; a balloon released by hand without a reset is put back by the
+  simulator itself). The batch notes such a flight as `气球被撞破`.
+
+The shipped settings file (`airsim_tracker/airsim_settings.json`, applied by
+copying it to `~/Documents/AirSim/settings.json` and restarting the
+simulator) selects `Burst`. Five-flight batches, one flight per scenario,
+on the final build (2026-12-09 14:40-15:08; 15/15 returned): `Burst`
+(`20261209-144023`, 5/5 hits, every scenario passed) truth speed
+17.3-22.2 -> 15.8-20.2 m/s, pre-strike miss 0.05-0.30 m (median 0.19 m),
+closest approach 0.15-0.43 m; `Impulse` (`20261209-145920`, 5/5 hits,
+every scenario passed) 16.4-21.6 -> 12.4-14.9 m/s, pre-strike miss
+0.06-0.44 m (median 0.24 m), closest approach 0.26-0.90 m, balloon
+4.0-11.0 m off and back within 3.1-4.7 s; `Push` (`20261209-145052`, 4
+strikes plus 1 pre-engagement `hover` tracker dismissal at 110 m, all 5
+returned) 17.7-22.1 -> 12.8-14.6 m/s, pre-strike miss on struck flights
+0.12-0.32 m, balloon 7.8-19.3 m off and back within 4.2-6.4 s, closest
+approach 0.79-1.03 m (`latch` and `user` hit; `acceptance` 1.00 m scored
+`opening_range`, `fast` 1.03 m missed the 1.0 m hit gate and tripped the
+attitude envelope). A wall would take 110 % of the speed and spin the
+craft at thousands of deg/s (7-15 m/s lost and 8-46 m of altitude before
+the 2026-12-07 change).
+
+A hit is still scored from the mission script's sampled closest approach
+(<= 1.0 m; the balloon script's 3 m proximity check only lifts its 2 m
+motion envelope and records the strike note), while the pre-strike miss is
+extrapolated from the truth sample immediately before the strike. The
+strike itself is identified as the first truth sample after the simulator
+answered it: from the first sample within 5 m up to one past the closest
+approach (skipping consecutive sample pairs spaced more than
+`max(0.06, 2.4 * median_dt)` s apart so a recorder gap is not mistaken for
+a strike), the balloon's velocity having changed by more than 2 m/s since
+the sample before (it is thrown, shoved or parked; nothing else moves it
+that fast), or else the interceptor's speed having fallen by more than
+3 m/s. The balloon comes first because the interceptor's speed loss depends
+on the geometry: until 2026-12-09 the speed rule alone missed oblique hits
+(`strike=False` where the speed drop was under 3 m/s, as well as Burst
+strikes) and fell back to the post-exchange closest/last-closing sample
+(the user scenario at 0.74-0.84 m where the pass had come within
+0.29-0.44 m). `--analyze` overwrites `results.json` and on batches flown
+before that date no longer reproduces their stored miss figures (any
+`results_before_strike_rule.json` copies in `/tmp/bf_scenarios` were
+saved manually before re-analysing). The per-flight `有碰撞` note comes
+from the same rule or from the balloon script's burst line, and
+`tools/airsim_diag/summarize.py` finds the strike the same way.
+
+The strike leaves the interceptor turning. With the 1 kg modes the truth
+rate peaks at 140-485 deg/s (the 8 rad/s cap, plus the controller's own
+commands) and the heading is typically 50-125 deg off within 0.7 s; with
+`Burst` 73-446 deg/s and 4-119 deg. The node is guiding only until the
+tracker loses the balloon 0.6-0.8 s after the strike as the interceptor
+passes it, and the node's terminal-dropout COAST (1.5 s) then repeats its
+last command. When the strike had already turned the heading, that command
+is a roll rate of 70-100 deg/s: in 10 of 67 strikes over 2026-12-08/09
+`|roll|` crossed 89 deg 1.2-2.7 s after the strike (up to 2.8 s past
+90 deg); 8 recovered by themselves and returned, while the 2 that missed
+the 1.0 m hit gate (closest approach 1.02 m and 1.03 m, both in `Push`,
+where supervision stayed active past 1.2 s) tripped the mission script's
+attitude envelope (`|roll|` or `|pitch|` past 89 deg) and recovered via
+RTH. `MaxTurnRate` only shrinks the heading error that produces that
+command; the direct levers are in the node (the frozen roll rate, the
+length of COAST).
+
+The simulator's log (`Unreal/Environments/Blocks/Saved/Logs/Blocks.log`;
+each start moves the previous one to `Blocks-backup-<time>.log`) says what
+is in force and what each strike did: `AirSim soft target registered:
+TargetDrone, <Mode> mode, ...` at start; `AirSim soft target contact #N:
+Copter struck|burst the balloon; the striker went from A m/s before the
+encounter's first exchange to B m/s after exchange k of it, ...` at a
+strike (#N counts the exchanges of the simulator session, k is 1 unless the
+frame's first look fell on a later one); `AirSim soft target push ended: N
+exchanges over T s, ...` when an encounter had more than one exchange; `AirSim
+soft target burst: pawn hidden at ..., 14 pieces, skin yes`.
+
+The strength is tunable without a rebuild under `FastPhysicsEngine` /
+`SoftTarget` in the same file: `ContactMode` (`Impulse`, `Push` or `Burst`,
+in any case with blanks around; anything else is logged and read as
+`Impulse`), `EffectiveMass` (kg, `Impulse` and `Push`; on a centred hit the
+interceptor loses `mass / (2 + mass)` of its closing speed; <= 0 switches
+those modes off), `BurstMass` (kg, `Burst` only, where `EffectiveMass` plays
+no part; 0 is a burst without an impulse, negative switches `Burst` off),
+`Radius` (<= 0 switches everything off), `MaxTurnRate` (rad/s cap on the
+turn, per encounter; <= 0: none), `BalloonShare` (`Impulse` only: thrown
+speed as a fraction of the momentum-consistent one), `ArmScale` (the lever
+below the cap), `Restitution`. A value of the wrong type is logged by
+key name and only that key keeps its default. A diverged simulator is
 flagged only from the flight's own start
 (the recorder starts before the mission script resets the simulator), and
 the mission script ends a return at once when the craft's speed passes

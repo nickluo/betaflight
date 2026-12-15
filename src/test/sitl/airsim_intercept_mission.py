@@ -6,7 +6,7 @@ Orchestrates the full engagement against a running Cosys-AirSim environment:
   1. fresh SITL (provisioned: GPS virtual, aux table, GPS-Rescue RTH)
   2. apm_bridge custom_link relay (AirSim 5764 <-> bridge <-> SITL 5763)
   3. airsim_tracker (YOLO+nanotrack) + drone_interceptor (relative IMM-UKF)
-  4. balloon flies to the standoff point (~70 m out, >40 m alt; separate script)
+  4. balloon flies to the standoff point (packaged profile: 80 m out, 50 m up; separate script)
   5. ground yaw alignment toward the balloon, ARM (props spin up; the bridge
      auto-publishes tracker_trigger ON on the arm edge)
   6. wait for visual lock -> tracker_trigger MISSION
@@ -119,191 +119,88 @@ INTERACTIVE_CONTROLS = (
 )
 
 
-# Bridge gimbal MISSION window of the launcher profile (deg, ROS FLU relative pitch): the
-# camera holds at least 90 - this value above the body nose.
-LAUNCHER_PITCH_MISSION_MAX = 70.0
-
 # The simulator's camera: the image the simulator delivers (airsim_settings.json, checked against
 # --img-w/--img-h) at the horizontal FOV --hfov (applied with simSetCameraFov on launcher runs).
-# Also what the interceptor node must assume for these flights - its yaml carries the REAL
-# camera's intrinsics.
+# Also what both nodes must assume for these flights: drone_interceptor's yaml carries the REAL
+# camera's intrinsics (the bridge's simulator profile already carries these values).
 SIM_IMAGE_PX = (1536, 960)
 SIM_HFOV_DEG = 72.0
-# The simulator balloon's effective visual width and the image brake tuned on that camera (px*m/s):
-# what every simulator flight runs with, whichever the backend - the yaml carries the real
-# machine's w_guess, which must not reach a simulator flight.
+# What describes the SIMULATOR rather than the vehicle. apply_interceptor_profile writes it on top
+# of the yaml's tuning, and nothing else (user decision 2026-12-14: the mission script does not
+# tune the nodes - drone_interceptor's parameters come from config/relative_imm_ukf_params.yaml
+# and apm_bridge's from parameters/sitl_parameters.yaml; a per-run change goes through --param).
+# The simulator balloon's effective visual width (m): the yaml's w_guess is the real target's
+# (0.8 m) and must not reach a simulator flight. The width prior is FROZEN at it: the monocular
+# w_est converged 0.56..0.81 run to run (3x r_est scale error), which mistimed every range-keyed
+# gate; 1.3 m = bbox width x range / focal measured on a recording (1.26-1.48 m over 6-70 m).
 SIM_TARGET_WIDTH_M = 1.3
-SIM_VISUAL_SPEED_GAIN = 2000.0
-# The same image brake in the node's camera- and target-independent form: the closing speed the
-# cap allows per metre of range ((m/s)/m) - SIM_VISUAL_SPEED_GAIN divided by (focal * width) on
-# the simulator camera for the balloon, written out so that it can be compared with the yaml's.
-# The node derives the per-pixel gain for the camera and target actually flown (slope x focal x
-# width), so the yaml carries this one value for the real machine as well (about 1552 px*m/s at
-# 1333 px and 0.8 m) instead of a hand-scaled number. The unit tests pin it to the formula.
-SIM_VISUAL_SPEED_SLOPE = 1.4554137179594566
+# [LESO backend] Aim this far BELOW the bbox centre (m): the detector locks the balloon's envelope,
+# whose centre sits above the pawn origin the mission scores. Measured mean vertical miss at the
+# closest approach: aim 0.675 -> 0.39 m low (v2), 0.27 -> 0.20 low (v3), 0.20 -> 0.14 low (A).
+# The yaml's 0.1 m is the real target's.
+SIM_AIM_DROP_M = 0.20
+# [LESO backend] Full-rate LESO diagnostics stream, read by the offline recorder
+# (drone_interceptor tools/airsim_diag/recorder.py). The vehicle's yaml does not publish it.
+SIM_LESO_DEBUG_TOPIC = "/fpv/leso/debug"
+# The node's image brake is the yaml's controller.visual_speed_slope, a camera- and target-
+# independent form (closing speed the cap allows per metre of range): the node turns it into a
+# per-pixel gain with the focal length and target width actually flown. The yaml's value is the
+# simulator brake, 2000 px*m/s on this camera for this balloon; the unit test pins that relation.
 
 
-def apply_interceptor_profile(params, args):
-    """Keep the yaml's shared tuning; apply the CLI limits, the simulator's sensors (camera,
-    bias-free IMU) and the SITL attitude source."""
-    params["estimation"]["gyro_attitude_during_mission"] = False
+def apply_interceptor_profile(params, args, overrides=()):
+    """The simulator's sensors and environment on top of the yaml's tuning - nothing else.
+
+    drone_interceptor's parameters come from config/relative_imm_ukf_params.yaml (the vehicle's
+    profile). The mission does not tune the node (user decision 2026-12-14; until then it wrote
+    the leso.* block, the gimbal window, the heading-rate limit, the speed caps and more from
+    here, which is how the simulator came to fly a different gimbal loop from the vehicle). It
+    writes only what describes the simulator:
+      - camera: the image the simulator delivers (--img-w/--img-h/--hfov). The yaml's intrinsics
+        would take precedence over fov_deg, so they are dropped.
+      - imu_bias: zeros (the simulator's IMU is bias-free; the yaml's is the vehicle's calibration).
+      - controller.v_des: --guidance-speed.
+      - estimation.w_guess / freeze_width: the simulator balloon's visual width (the yaml's is
+        the real target's).
+      - leso backend (the yaml's guidance.backend): leso.aim_drop_m and the diagnostics topic.
+      - the airborne handover's standing start (controller.standing_start), leso backend only.
+    `overrides` are the keys the user set with --param; those always win.
+
+    云台俯仰参数域为相机相对机身的 ROS FLU 俯仰 (X 轴向 +Z 旋转为负, 向上 = -90°, 过天顶连续):
+    AIM 期望 = -90+pitch_aim, MISSION 窗口 = [-90+pitch_mission_min, -90+pitch_mission_max],
+    桥把窗口经安装换算到关节域 - 都在 apm_bridge 的 yaml 里, 任务脚本不再写。
+    """
+    def put(section, key, value):
+        """Write a simulator value unless the user set this key with --param."""
+        if f"{section}.{key}" not in overrides:
+            params.setdefault(section, {})[key] = value
+
     # The yaml is the REAL machine's profile (2026-12-07): what describes the vehicle must not
-    # reach the simulator. Its accelerometer calibration (imu_bias) is not the simulator's: the
-    # simulator's IMU is bias-free (user rule: AirSim zeros, the real machine the calibrated
-    # vector). Its camera is not the simulator's either: the node takes the camera this script
-    # sets up (SIM_IMAGE_PX / SIM_HFOV_DEG, i.e. --img-w/--img-h/--hfov). intrinsics would take
-    # precedence over fov_deg, so it is dropped.
-    params["imu_bias"] = [0.0, 0.0, 0.0]
-    params.setdefault("camera", {}).update(
-        width_px=int(getattr(args, "img_w", SIM_IMAGE_PX[0])),
-        height_px=int(getattr(args, "img_h", SIM_IMAGE_PX[1])),
-        fov_deg=float(getattr(args, "hfov", SIM_HFOV_DEG)))
-    params["camera"].pop("intrinsics", None)
-    # Guidance backend A/B (drone_interceptor guidance.backend): the LESO
-    # LOS-space observer (leso.*) or the IMM-UKF baseline. Since 2026-12-07 the
-    # yaml (drone_interceptor config/relative_imm_ukf_params.yaml) carries this
-    # deployed-detector profile itself - it was synced from here so that the
-    # real machine and the simulator run one set of control parameters
-    # (lambda_az frame jitter measured 24.7 deg rms / bbox size +-15-25%
-    # over-bound: without it the observer rails and the camera guard aborts;
-    # see drone_interceptor doc/leso_dev_plan.md P4). The ROS harness keeps the
-    # former hot profile through the extra_params overlay in its
-    # prototype/run_scenario.sh.
-    # The leso settings follow the backend the node will run - the CLI's, else the yaml's (leso
-    # since the user's 2026-12-07 edit) - not the CLI flag alone.
-    leso_run = (getattr(args, "guidance_backend", None)
-                or params.get("guidance", {}).get("backend")) == "leso"
-    if getattr(args, "guidance_backend", None) or leso_run:
-        if getattr(args, "guidance_backend", None):
-            params.setdefault("guidance", {})["backend"] = args.guidance_backend
-        # full-rate LESO diagnostics stream (consumed by the offline recorder)
-        params.setdefault("leso", {})["debug_topic"] = "/fpv/leso/debug"
-        if leso_run:
-            # AirSim (deployed-detector) profile - the same leso.* values the yaml
-            # now carries (synced 2026-12-07): for a leso run this is a same-value
-            # rewrite, kept as the mission's explicit declaration. Change both
-            # together (test_profile_matches_airsim_mission in drone_interceptor
-            # test/leso_params_consistency_test.py compares them). The floor gate
-            # and the visual floor set below are control values the yaml carries
-            # too; the simulator's target width and per-pixel gain are written for
-            # every backend after this block (gyro_attitude_during_mission is
-            # still forced to False above for imm_ukf).
-            # Ground truth for these numbers: full-rate recordings (bbox / gimbal /
-            # IMU / truth) replayed through the real estimator, 2026-11-25 — see
-            # drone_interceptor/doc/leso_dev_plan.md "P6".
-            params.setdefault("leso", {}).update({
-                # Observer bandwidth. The bbox arrives 87 ms after exposure (p95
-                # 104 ms); a continuous LESO with a delayed correction is only well
-                # damped while wo*delay <~ 0.7-1 -> wo 8 (15 was tuned in the ROS
-                # harness, whose latency is 50 ms, and sat at the stability edge
-                # here). Replay of a recorded flight, lamdot error rms T-2.5..T-0.7 s:
-                # wo 15: 0.117, 10: 0.084, 8: 0.074, 6: 0.066 rad/s.
-                "wo": 8.0,
-                # PN on the OWNSHIP closing speed: a = N*Vc_own*lamdot (no vision
-                # scale). N is scheduled down to N_low at |lamdot| >= N_ldot_hi.
-                "N": 5.0,
-                "N_low": 4.0,
-                # Control-side lamdot smoothing / deadband. The observer's lamdot
-                # is clean now (error ~0.02-0.05 rad/s on the approach), so the old
-                # 0.35 s EMA — a band-aid for the broken observer — only lagged the
-                # terminal (0.5 rad/s error while the true rate ramped).
-                "x2_ctrl_tau": 0.08,
-                # 0.015 deadband froze the small terminal rates (true lamdot is
-                # 0.03-0.08 rad/s on the approach); 0.004 is below the estimate's
-                # own noise (0.02) yet removes the standstill chatter.
-                "x2_deadband": 0.004,
-                # Heading: P-only on the boresight-relative bearing (the lamdot
-                # feedforward wagged the nose under the old noisy estimate).
-                "yaw_ff_gain": 0.0,
-                "yaw_ff_max": 0.5,
-                # Lateral authority per channel [m/s^2]. 8 saturated for the whole
-                # terminal whenever the LOS rate exceeded ~0.07 rad/s at 22 m/s
-                # closing (recorded flight: PN demand -10..-34, clamped to -8).
-                "a_lat_max": 14.0,
-                # eta (optical expansion) filter noise model: the tracker's bbox
-                # size jitter is multiplicative (+-15-25%).
-                "eta_q": 0.01,
-                "eta_sigma_frac": 0.15,
-                "eta_r_floor": 0.01,
-                # Launch pitch-over: accept frames but hold the observer for the
-                # first 2.5 s.
-                "quarantine_s": 2.5,
-                # Vertical law = elevation PN (closed loop on the LOS elevation rate
-                # with the IMU ownship accel inside the observer). The cascaded
-                # altitude track is a velocity P-law: it lagged the needed climb
-                # (9-14 m/s needed vs 4-9 realised) because AirSim delivers ~0.71x
-                # of the commanded collective thrust and the FC-attitude strapdown
-                # over-read the climb by 1.5 m/s -> 0.73 m low pass (obs_r1).
-                "vertical_pn": True,
-                # Aim 0.20 m BELOW the bbox centre. The detector locks the balloon's
-                # envelope, whose centre sits above the pawn origin the mission
-                # scores, so aiming at the bbox centre passes high. Measured mean
-                # vertical miss at closest approach: aim 0.675 -> 0.39 m low (v2),
-                # 0.27 -> 0.20 low (v3), 0.20 -> 0.14 low (A); lateral and
-                # along-track errors now dominate, so 0.20 is kept as validated.
-                "aim_drop_m": 0.20,
-                # Scale-free APN bias (N/2)*kR*R_hat*(d_hat - 2*eta*lamdot): OFF.
-                # Replay: mean ~0, std 1.4-2.5 m/s^2, saturated 50-60% of the time —
-                # noise-dominated (R_hat = Vc/eta amplifies d_hat noise; the target's
-                # true centripetal accel is 0.78 m/s^2, worth ~1 m/s^2 of ideal bias).
-                "apn_kr": 0.0,
-                # Measurement = the IMM-UKF's filtered bearing. Recording: it equals
-                # the raw pixel+pose LOS of the same image to 0.1-0.2 mrad, i.e. the
-                # UKF does not add noise; the raw LOS itself is 5-9 mrad vs truth at
-                # all ranges with zero content lag.
-                "use_estimator_los": True,
-                # Scale-free terminal axial braking: OFF. In the observer-fix batch
-                # it engaged only 0.7-1.2 s before the pass and then braked the
-                # vehicle to the target's speed -> +-0.7-0.9 m along-track misses
-                # (obs_r2 behind -0.67, obs_r4 +0.94), while the unbraked pass
-                # (obs_r1, 25.7 m/s) had only 0.28/0.31 m lateral error.
-                "sft_enable": False,
-            })
-            # Strapdown attitude: GYRO-integrated from the rest attitude. The FC's
-            # accel-fused attitude is biased +5..+9 deg nose-up during the dive, so
-            # a_world = R*f - g carried -1..-2 m/s^2 along-track and +0.5..+0.7
-            # vertical: own velocity 16% low and climb over-read at T-1 s
-            # (recording replay: along-track error -2.19 -> -0.34 m/s with the
-            # gyro attitude).
-            params["estimation"]["gyro_attitude_during_mission"] = True
-            # Axial chain: an orbiting target's endgame LOS rate is physically
-            # >= v_perp/r, so the stock 0.15 rad/s floor gate never engaged and
-            # the image brake stalled the closure (5.48 m radial miss). The floor
-            # gate and the 11 m/s floor are control values (the yaml carries the
-            # same ones); the image brake is written for every backend below, as a
-            # slope the node turns into the per-pixel gain (SIM_VISUAL_SPEED_SLOPE).
-            params["controller"]["terminal_speed_los_rate_threshold"] = 0.6
-            params["controller"]["visual_speed_floor"] = 11.0
-            # Respect the gimbal's MISSION window: the pitch-only camera cannot point
-            # below nose + (90 - pitch_mission_max) = 20 deg (apply_bridge_profile). Every
-            # hit touches that bound 0.2-2.4 s before the pass; when the nose rises to
-            # within 20 deg of the balloon earlier - axial braking in the 35 m arrival
-            # envelope, an attitude-estimate bias - the camera is dragged up and the
-            # balloon leaves the image (2026-11-25 batch: 4 of 30 flights at 18-52 m).
-            # Nose-up is limited so the balloon stays at least this fraction of the
-            # vertical half-FOV inside the bottom edge.
-            params["controller"]["gimbal_window_min_deg"] = 90.0 - LAUNCHER_PITCH_MISSION_MAX
-            params["controller"]["gimbal_window_keep_frac"] = 0.5
-            # Heading-rate limit: the camera yaws with the body, so the heading P-law turns a
-            # bearing error into an image sweep the tracker must follow. In two flights of that
-            # batch a 2-5 deg bearing error at activation grew into a 38-46 deg boresight swing
-            # and 57-61 deg of bank (tracker box lagging, lateral command saturated); the 24
-            # hits never commanded more than 8 deg/s of yaw.
-            params["controller"]["max_yaw_rate"] = 0.15
-            # Launch timing: the launcher is released on the first interceptor control command
-            # (user decision 2026-11-26; that part stands). Since 2026-12-04 the ground-launch
-            # boost is always the held one (the node's launch.* in the interceptor yaml, for every
-            # backend): the first command is thrust_g along the body axis at zero body rates, and
-            # the guidance's pitch-over starts when the accelerometer shows the craft free (on
-            # this unlatched tray: at lift-off). The former rate hand-over ramp
-            # (control.launch_rate_delay_s / launch_rate_ramp_s) is gone: it doubled the slide
-            # back down the tray (20-46 cm vs 12-17 cm) and would have scaled the hold's own
-            # correction. Launch-phase attitude failures (body jammed in / snapped by the tray,
-            # FC attitude 8-37 deg off) are a simulator launch-mechanics effect; see
-            # doc/leso_dev_plan.md "P7 续 3/5".
-    # A hover handover (--no-launcher, scripted) is a standing start: the craft is at rest when the
-    # mission triggers, as one on its launcher is. Not in an interactive session, where the pilot
-    # may pulse MISSION at any speed. The node's from-rest lateral laws then apply - the
+    # reach the simulator, but its tuning does - the simulator flies the vehicle's parameters.
+    if "imu_bias" not in overrides:
+        params["imu_bias"] = [0.0, 0.0, 0.0]
+    # (three literal put() calls rather than a loop over the keys: drone_interceptor's
+    # test/leso_params_consistency_test.py reads every parameter write from this function's source
+    # and can only follow literal keys)
+    put("camera", "width_px", int(getattr(args, "img_w", SIM_IMAGE_PX[0])))
+    put("camera", "height_px", int(getattr(args, "img_h", SIM_IMAGE_PX[1])))
+    put("camera", "fov_deg", float(getattr(args, "hfov", SIM_HFOV_DEG)))
+    if "camera.intrinsics" not in overrides:
+        params.setdefault("camera", {}).pop("intrinsics", None)
+    put("controller", "v_des", args.guidance_speed)
+    put("estimation", "freeze_width", True)
+    put("estimation", "w_guess", SIM_TARGET_WIDTH_M)
+
+    # The leso settings are the yaml's; only the simulator's target and diagnostics are written
+    # here, for the backend the node will run (the yaml's, unless --param changed it).
+    leso_run = params.get("guidance", {}).get("backend") == "leso"
+    if leso_run:
+        put("leso", "debug_topic", SIM_LESO_DEBUG_TOPIC)
+        put("leso", "aim_drop_m", SIM_AIM_DROP_M)
+
+    # A hover handover (--no-launcher, scripted) is a standing start: the craft is at rest when
+    # the mission triggers, as one on its launcher is. Not in an interactive session, where the
+    # pilot may pulse MISSION at any speed. The node's from-rest lateral laws then apply - the
     # quarantine law (controller.ground_launch_pn) and the observer's two azimuth floors - without
     # the launch boost (it is already flying). A target crossing while the craft has yet to build
     # speed is a ground launch's first seconds without its tray: with the airborne law a 5 m/s
@@ -313,54 +210,38 @@ def apply_interceptor_profile(params, args):
     # node would not call it a standing start.
     if (not getattr(args, "launcher", False) and not getattr(args, "interactive", False)
             and leso_run):
-        params.setdefault("controller", {})["standing_start"] = True
-    # The simulator's own target and camera scale, for EVERY backend: the node's width
-    # lock and its image brake do not depend on the guidance backend, and the yaml carries
-    # the real machine's width here (w_guess 0.8 since the user's 2026-12-07 edit), which
-    # must not reach a simulator flight.
-    # Width prior: FREEZE at the detector-equivalent size. The monocular w_est
-    # converged 0.56..0.81 run to run (3x r_est scale error), which mistimed every
-    # range-keyed gate. 1.3 m = bbox width x range / focal measured on a recording
-    # (1.26-1.48 m over 6-70 m).
-    params["estimation"]["freeze_width"] = True
-    params["estimation"]["w_guess"] = SIM_TARGET_WIDTH_M
-    # Image brake over the floor set above, in the camera- and target-independent form: the
-    # node derives the per-pixel gain as slope x focal x width (SIM_VISUAL_SPEED_GAIN on the
-    # simulator camera for the balloon). The yaml carries the same slope; the per-pixel
-    # controller.visual_speed_gain is left alone - the node ignores it while the slope is set.
-    params["controller"]["visual_speed_slope"] = SIM_VISUAL_SPEED_SLOPE
-    controller = params["controller"]
-    controller["v_des"] = args.guidance_speed
-    controller["v_pn_ref"] = min(args.guidance_speed, controller["v_pn_ref"])
-    controller["turn_radius_cap_factor"] = args.turn_cap_factor
-    params["control"]["rate_control_attenuation"] = args.rate_control_attenuation
-    # The launch boost is the interceptor yaml's (held attitude until the craft is free), for
-    # every backend; --launcher-release-delay stands in for a latch.
-    params["physics"]["v_climb"] = args.climb_speed
-    params["physics"]["v_descent"] = args.climb_speed
-    # Missile-mode dive envelope: raise the thrust tilt cap past the flight 65/68 deg profile
-    # (the quaternion attitude layer is valid through +-90 deg; 95 lets the thrust axis pass
-    # horizontal). None keeps the yaml flight profile.
-    if args.max_tilt is not None:
-        params["physics"]["max_tilt_deg"] = args.max_tilt
-        params["physics"]["max_tilt_terminal_deg"] = args.max_tilt
-    # Terminal closure floor: the kinetic-intercept pass-through speed. Lower it for
-    # close-precision work against a slow/static target — the miss distance scales with it
-    # (0.25 s of vertical/axial timing error at 12 m/s is 3 m; at 6 m/s it is 1.5 m).
-    if args.terminal_floor is not None:
-        params["controller"]["terminal_speed_floor"] = args.terminal_floor
-    # Monocular width prior override (--target-width): the mission writes the simulator
-    # balloon's effective width (SIM_TARGET_WIDTH_M); the yaml's w_guess is the real target's.
-    # An inaccurate prior biases r_est ~proportionally (no radar in these runs) and with it
-    # every range-keyed gate and the vertical arrival decomposition.
-    if args.target_width is not None:
-        params["estimation"]["w_guess"] = args.target_width
+        put("controller", "standing_start", True)
     return params
 
 
+def prepare_interceptor_profile(profile, destination, args, param_items):
+    """The interceptor node's profile for this flight, written to `destination`: its yaml's
+    parameters with the explicit --param overrides first and the simulator's values on top
+    (apply_interceptor_profile; they skip every key the user set). Returns the overrides.
+    The order matters: the node refuses a parameter of another type than the yaml declares (so
+    the overrides read the yaml's types), and the simulator's leso values must follow the backend
+    the node will run (the yaml's, unless --param moved it)."""
+    params = profile["interceptor_node_relative_imm_ukf"]["ros__parameters"]
+    overrides = apply_param_overrides(params, param_items)
+    apply_interceptor_profile(params, args, overrides)
+    destination.write_text(yaml.safe_dump(profile))
+    return overrides
+
+
+def prepare_bridge_profile(source, destination, args):
+    """The bridge's profile for this flight, written to `destination`: parameters/sitl_parameters.yaml
+    plus the simulator's camera (apply_bridge_profile) - nothing else, the bridge's tuning is the
+    yaml's. Returns the launch arguments that pass the file and, if given, --pitch_aim."""
+    profile = yaml.safe_load(source.read_text())
+    apply_bridge_profile(profile, args)
+    destination.write_text(yaml.safe_dump(profile))
+    return [f"parameters:={destination}",
+            *([f"pitch_aim:={args.pitch_aim}"] if args.pitch_aim is not None else [])]
+
+
 def apply_param_overrides(params, items):
-    """--param k=v overrides, applied after the backend profile (dotted keys). The value is
-    inferred: true/false -> bool; a number -> the type the key already has in the profile (the
+    """--param k=v overrides, applied BEFORE the simulator's values, which skip every key set
+    here (dotted keys). The value is inferred: true/false -> bool; a number -> the type the key already has in the profile (the
     node refuses a parameter of another type); an array parameter (imu_bias, camera.intrinsics)
     -> a list of numbers written [a, b, c]; anything else -> the raw text. {dotted key: value}."""
     overrides = {}
@@ -411,25 +292,39 @@ def apply_param_overrides(params, items):
     return overrides
 
 
-def apply_bridge_profile(profile, launcher_mounted):
-    """SITL bridge parameters for the mounted-launcher gimbal tuning.
+BRIDGE_PARAMETERS = "install/apm_bridge/share/apm_bridge/parameters/sitl_parameters.yaml"
 
-    云台俯仰参数域为 ROS FLU 相对俯仰 (X 轴向 +Z 旋转为负, 向上 = -90°):
-    AIM 期望 = -90+pitch_aim, MISSION 窗口 = [-90+pitch_mission_min, -90+pitch_mission_max]
-    (内部抬头正关节域取反: AIM 目标 90-pitch_aim, 窗口 [90-max, 90-min])。
-    旧键 pitch_max 自 bridge 参数改名 (pitch_travel_min/max) 起即为无效死键, 已移除;
-    机械行程沿用 base yaml 的 ±120°。
+
+def bridge_parameters_path(ros_ws):
+    return ros_ws / BRIDGE_PARAMETERS
+
+
+def bridge_gimbal_pitch_aim(ros_ws):
+    """gimbal.pitch_aim (deg) of the bridge profile the flight will run, None if it cannot be read.
+    The virtual launcher is laid out for this AIM line (90 - pitch_aim above the nose)."""
+    try:
+        profile = yaml.safe_load(bridge_parameters_path(Path(ros_ws).expanduser()).read_text())
+        return float(profile["custom_link_bridge"]["ros__parameters"]["gimbal"]["pitch_aim"])
+    except (OSError, KeyError, TypeError, ValueError, yaml.YAMLError):
+        return None
+
+
+def apply_bridge_profile(profile, args):
+    """apm_bridge's parameters come from parameters/sitl_parameters.yaml - the vehicle's gimbal
+    included: upright C20S mount, encoder travel, AIM, MISSION window (converted to the joint
+    domain through the mount) and the tracking loop. The mission does not tune the bridge
+    (user decision 2026-12-14; until then its launcher profile wrote the AIM and window numbers
+    and a tracking loop of its own: 140 deg/s and no rate feedforward against the vehicle's
+    600 deg/s and 1.0). It writes only the simulator's camera, the same --img-w/--img-h/--hfov
+    the interceptor node gets: the MISSION gimbal loop derives the target line of sight from box
+    pixels and needs the intrinsics of the image the simulator delivers.
     """
     params = profile["custom_link_bridge"]["ros__parameters"]
-    if launcher_mounted:
-        gimbal = params["gimbal"]
-        gimbal["pitch_aim"] = 10.0            # -80° (上仰 80°, 与旧约定 -10 等价)
-        gimbal["pitch_mission_min"] = -20.0   # 关节窗口 [-110°, -20°] (抬头域 [20°, 110°])
-        gimbal["pitch_mission_max"] = LAUNCHER_PITCH_MISSION_MAX
-        gimbal["mission_on_ground"] = True
-        gimbal.update(tracking_gain=2.0, tracking_max_rate=140.0,
-                      tracking_max_accel=600.0, tracking_filter_tau=.12,
-                      tracking_rate_feedforward=0.0)
+    for key, value in (("width_px", int(getattr(args, "img_w", SIM_IMAGE_PX[0]))),
+                       ("height_px", int(getattr(args, "img_h", SIM_IMAGE_PX[1]))),
+                       ("fov_deg", float(getattr(args, "hfov", SIM_HFOV_DEG)))):
+        params.setdefault("camera", {})[key] = value
+    params.setdefault("camera", {}).pop("intrinsics", None)   # would take precedence over fov_deg
     return profile
 
 
@@ -825,7 +720,8 @@ class InterceptMission:
         self.workdir = None
         self.stage = "preflight"
         self.bridge = None
-        self.pitch_aim = None  # None = profile default (10.0); set by auto-calibration
+        self.max_tilt_deg = None  # physics.max_tilt_deg of the interceptor profile (start_ros)
+        self.pitch_aim = None  # None = the bridge yaml's pitch_aim; set by the handover's AIM calibration
         self.airborne_timestamp = None
         self.launcher = None
         self.hard_collision = False
@@ -1062,7 +958,7 @@ class InterceptMission:
         # the quaternion attitude layer's +-90 deg validity limit (an overhead
         # target demands a near-vertical attitude; observed peaks 85-86 deg).
         # Keep a margin below the limit so a genuine flip/derange still trips.
-        tilt_limit = max(89.0, (self.args.max_tilt or 0.0) + 4.0)
+        tilt_limit = max(89.0, (getattr(self, "max_tilt_deg", None) or 0.0) + 4.0)
         if horizontal > 300 or height > 150 or max(abs(state["rpy"][0]),
                                                    abs(state["rpy"][1])) > tilt_limit:
             return horizontal, height
@@ -1123,8 +1019,15 @@ class InterceptMission:
         # Approach the launch surface from above; its height differs between
         # editor Play and standalone game origins.
         if self.args.launcher:
+            # The virtual launcher is laid out for the bridge's AIM line (90 - gimbal.pitch_aim
+            # above the nose), which only parameters/sitl_parameters.yaml sets.
+            pitch_aim = bridge_gimbal_pitch_aim(self.args.ros_ws)
+            if pitch_aim is None:
+                raise RuntimeError(f"cannot read the bridge's gimbal.pitch_aim from "
+                                   f"{bridge_parameters_path(self.args.ros_ws)}: the launcher needs it")
             self.launcher = AirsimLauncher(self.client, self.args.host, self.args.rpc_port,
-                                           self.args.reference_camera, self.args.launcher_forward)
+                                           self.args.reference_camera, self.args.launcher_forward,
+                                           aim_pitch_deg=pitch_aim)
             if self.args.launcher_overview:
                 # Debug-only overhead view of the launcher; off by default for
                 # performance (settings check + two pose RPCs + a capture).
@@ -1278,14 +1181,12 @@ class InterceptMission:
         self.spin_thread = threading.Thread(target=rclpy.spin, args=(self.ros_iface,), daemon=True)
         self.spin_thread.start()
 
-        bridge_parameters = self.args.ros_ws / "install/apm_bridge/share/apm_bridge/parameters/sitl_parameters.yaml"
-        bridge_args = [] if self.args.pitch_aim is None else [f"pitch_aim:={self.args.pitch_aim}"]
-        if self.launcher is not None:
-            profile = yaml.safe_load(bridge_parameters.read_text())
-            apply_bridge_profile(profile, True)
-            bridge_parameters = self.workdir / "bridge_parameters.yaml"
-            bridge_parameters.write_text(yaml.safe_dump(profile))
-            bridge_args.append(f"parameters:={bridge_parameters}")
+        # The bridge runs a profile written for this flight: parameters/sitl_parameters.yaml plus
+        # the simulator's camera. restart_bridge relaunches with the same file, so an AIM
+        # calibration restart (airborne handover only) keeps all of it.
+        self.bridge_parameters = self.workdir / "bridge_parameters.yaml"
+        bridge_args = prepare_bridge_profile(
+            bridge_parameters_path(self.args.ros_ws), self.bridge_parameters, self.args)
         self.bridge = ManagedProcess(
             "apm_bridge", self.ros_launch_argv("apm_bridge", "sitl.launch.py",
                 bridge_args),
@@ -1332,11 +1233,9 @@ class InterceptMission:
         config_path = self.args.ros_ws / "install/drone_interceptor/share/drone_interceptor/config/relative_imm_ukf_params.yaml"
         profile = yaml.safe_load(config_path.read_text())
         params = profile["interceptor_node_relative_imm_ukf"]["ros__parameters"]
-        apply_interceptor_profile(params, self.args)
-        overrides = apply_param_overrides(params, self.args.param)
-        if "guidance.backend" in overrides:
-            raise RuntimeError("--param guidance.backend is not supported: use --guidance-backend "
-                               "(the leso settings follow that flag, else the yaml's backend)")
+        # --param overrides first, then the simulator's values (prepare_interceptor_profile)
+        profile_path = self.workdir / "interceptor_parameters.yaml"
+        overrides = prepare_interceptor_profile(profile, profile_path, self.args, self.args.param)
         camera = params.get("camera", {})
         if camera.get("intrinsics") is None and (
                 camera.get("width_px"), camera.get("height_px"), camera.get("fov_deg")) != (
@@ -1345,14 +1244,13 @@ class InterceptMission:
             log("WARNING: --param moved the node's camera away from the simulator's image and "
                 "FOV (--img-w/--img-h/--hfov): the node and the simulator now disagree")
         self.report.setdefault("configuration", {})["param_overrides"] = overrides
-        profile_path = self.workdir / "interceptor_parameters.yaml"
-        profile_path.write_text(yaml.safe_dump(profile))
+        self.max_tilt_deg = float(params["physics"]["max_tilt_deg"])   # the safety envelope's attitude bound
         self.report["configuration"] = {
-            "guidance_speed_m_s": self.args.guidance_speed,
-            "climb_speed_limit_m_s": self.args.climb_speed,
-            "turn_cap_factor": self.args.turn_cap_factor,
+            "guidance_speed_m_s": params["controller"]["v_des"],
+            "climb_speed_limit_m_s": params["physics"]["v_climb"],
+            "turn_cap_factor": params["controller"]["turn_radius_cap_factor"],
             "sitl_imu_dcm_kp": 2500,
-            "rate_control_attenuation": self.args.rate_control_attenuation,
+            "rate_control_attenuation": params["control"]["rate_control_attenuation"],
             "balloon_motion": self.args.balloon_motion,
             "balloon_orbit_radius_m": self.args.balloon_orbit_radius,
             "balloon_orbit_speed_m_s": self.args.balloon_orbit_speed,
@@ -1415,22 +1313,6 @@ class InterceptMission:
             "orbit_radius_m": self.args.balloon_orbit_radius,
             "orbit_speed_m_s": self.args.balloon_orbit_speed,
             "ready_speed_m_s": math.hypot(*target["vel"])}
-        # Two valid standoff geometries: the standard climb engagement (60-80 m horizontal,
-        # above the altitude floor; --balloon-min-alt 0 opts out for the missile-mode DIVE
-        # geometry with a ground-level target), or the NEAR-OVERHEAD geometry (<= 30 m
-        # horizontal, >= 40 m up) for launch sites ringed by trees — the near-vertical sightline
-        # clears any tree line and the mission yaws/aims the same way for any bearing.
-        # center_horiz = math.hypot(center[0] - self.origin[0], center[1] - self.origin[1])
-        # center_alt = self.origin[2] - center[2]
-        # overhead = center_horiz <= 30.0 and center_alt >= 40.0
-        # if not ((60 <= center_horiz <= 80 and center_alt > self.args.balloon_min_alt) or overhead):
-        #     raise RuntimeError("balloon standoff geometry out of bounds")
-        # if self.args.balloon_motion == "orbit":
-        #     radial_err = math.hypot(target["pos"][0] - center[0], target["pos"][1] - center[1])
-        #     if abs(radial_err - self.args.balloon_orbit_radius) > 2.5 or abs(target["pos"][2] - center[2]) > 2.5:
-        #         raise RuntimeError("balloon standoff geometry out of bounds")
-        # elif math.dist(target["pos"], center) > 2.5:
-        #     raise RuntimeError("balloon standoff geometry out of bounds")
 
     def launch_balloon(self):
         self.start_balloon()
@@ -1559,8 +1441,11 @@ class InterceptMission:
         self.ros_iface.gimbal_stamp = 0.0
         self.bridge.stop()
         self.processes.remove(self.bridge)
-        argv = self.ros_launch_argv("apm_bridge", "sitl.launch.py",
-                                    [f"pitch_aim:={self.pitch_aim:.1f}"])
+        # the same profile file the flight started with (the bridge yaml and the simulator's camera)
+        restart_args = [f"parameters:={self.bridge_parameters}"]
+        if self.pitch_aim is not None:
+            restart_args.append(f"pitch_aim:={self.pitch_aim:.1f}")
+        argv = self.ros_launch_argv("apm_bridge", "sitl.launch.py", restart_args)
         self.bridge = ManagedProcess("apm_bridge", argv,
                                      log_path=self.workdir / "bridge.log")
         self.bridge.start()
@@ -1577,11 +1462,20 @@ class InterceptMission:
         """Point the AIM boresight at the balloon elevation before detection.
 
         AIM requests body-relative pitch -90+pitch_aim (ROS FLU 域, 向上 = -90°;
-        抬头关节角 = 90-pitch_aim). The profile default (10 -> 80 deg up)
+        光轴高出机头的仰角 = 90-pitch_aim, 与安装无关: 关节角 = 该仰角 - 安装零位仰角,
+        立装下 AIM 关节是 -pitch_aim). The bridge yaml's default (10 -> 80 deg up)
         overshoots a ~33 deg-elevation target, so measure the actual boresight
         via /fpv/gimbal and correct pitch_aim, estimating the response slope
         empirically across bridge restarts (slope = -1 in this convention).
+
+        Airborne handover only. A launcher flight keeps the yaml's pitch_aim: the virtual
+        launcher is laid out for that AIM line, which is an operating step of the handover
+        (where the craft is to point before the trigger), not a tuning of the bridge - the only
+        bridge parameter this script still sets.
         """
+        if self.launcher is not None:
+            log("launcher flight: AIM is the bridge yaml's gimbal.pitch_aim (not calibrated)")
+            return
         if self.args.pitch_aim is not None:
             self.pitch_aim = self.args.pitch_aim
             log(f"gimbal pitch_aim fixed at {self.pitch_aim} (manual)")
@@ -1604,7 +1498,11 @@ class InterceptMission:
         if abs(wanted - boresight) <= 2.0:
             log("boresight within 2 deg of balloon; no pitch_aim correction")
             return
-        pairs = [(self.pitch_aim if self.pitch_aim is not None else 10.0, boresight)]
+        default_pitch_aim = self.pitch_aim if self.pitch_aim is not None else bridge_gimbal_pitch_aim(self.args.ros_ws)
+        if default_pitch_aim is None:
+            raise RuntimeError(f"cannot read the bridge's gimbal.pitch_aim from "
+                               f"{bridge_parameters_path(self.args.ros_ws)}: the AIM calibration starts from it")
+        pairs = [(default_pitch_aim, boresight)]
         slope = -1.0
         for iteration in range(3):
             p0, b0 = pairs[-1]
@@ -2878,8 +2776,6 @@ def parse_arguments(argv=None):
                         help="dynamic target circle radius about balloon-x/y/z (m)")
     parser.add_argument("--balloon-orbit-speed", type=float, default=1.5,
                         help="dynamic target tangential speed (m/s)")
-    parser.add_argument("--balloon-min-alt", type=float, default=40.0,
-                        help="minimum target altitude above the launch origin (m); 0 allows a\nground-level target for the missile-mode dive geometry (--max-tilt 95).")
     parser.add_argument("--face-target", action=argparse.BooleanOptionalAction, default=False,
                         help="airborne handover (--no-launcher): in the hover, yaw until the camera looks at "
                              "the balloon and keep it there until the trigger (the balloon has moved since "
@@ -2946,30 +2842,17 @@ def parse_arguments(argv=None):
                         help="launcher mode: frame and capture the debug LauncherOverview "
                              "overhead camera (off by default for performance)")
     parser.add_argument("--guidance-speed", type=float, default=20.0,
-                        help="interceptor desired closing speed (m/s)")
-    parser.add_argument("--climb-speed", type=float, default=20.0,
-                        help="climb/descent speed limit (m/s)")
-    parser.add_argument("--turn-cap-factor", type=float, default=.8,
-                        help="turn-radius speed governor, [0.3,1.0]; lower brakes earlier")
-    parser.add_argument("--max-tilt", type=float, default=None,
-                        help="override physics.max_tilt_deg/_terminal (deg). 95 = missile-mode dive envelope of the quaternion attitude layer; default keeps the yaml flight profile.")
-    parser.add_argument("--terminal-floor", type=float, default=None,
-                        help="override controller.terminal_speed_floor (m/s). Lower = slower\nkinetic pass with a proportionally tighter timing window; default keeps the yaml.")
+                        help="interceptor desired closing speed, controller.v_des (m/s)")
     parser.add_argument("--param", action="append", default=[], metavar="K=V",
-                        help="interceptor node parameter override (repeatable), applied after "
-                             "the backend profile, e.g. --param leso.wo=8 --param leso.N=5; "
-                             "an array is written [a, b, c]; the backend is chosen with "
-                             "--guidance-backend, not here")
-    parser.add_argument("--guidance-backend", choices=("imm_ukf", "leso"), default=None,
-                        help="drone_interceptor guidance.backend A/B (default: the profile "
-                             "yaml's backend, leso since 2026-12-07)")
-    parser.add_argument("--target-width", type=float, default=None,
-                        help="override estimation.w_guess (m) with the target's effective\nvisual width; calibrate from close-range bbox*GT_range/focal. Default: the "
-                             "simulator balloon's width the mission writes (the yaml's is the real target's).")
-    parser.add_argument("--rate-control-attenuation", action=argparse.BooleanOptionalAction,
-                        default=False, help="body-rate attenuation (off for Betaflight SITL)")
+                        help="interceptor node parameter override on top of the yaml and the "
+                             "simulator's values (repeatable), e.g. --param leso.wo=8 "
+                             "--param controller.v_pn_ref=15; an array is written [a, b, c]. "
+                             "Everything else comes from config/relative_imm_ukf_params.yaml "
+                             "(interceptor) and parameters/sitl_parameters.yaml (bridge)")
     parser.add_argument("--pitch-aim", type=float, default=None,
-                        help="override bridge gimbal.pitch_aim (deg) if detection needs it")
+                        help="airborne handover only: bridge gimbal.pitch_aim (deg) to hold "
+                             "instead of calibrating the AIM line to the balloon. The virtual "
+                             "launcher is laid out for the bridge yaml's value")
     parser.add_argument("--hfov", type=float, default=SIM_HFOV_DEG)
     parser.add_argument("--img-w", type=int, default=SIM_IMAGE_PX[0])
     parser.add_argument("--img-h", type=int, default=SIM_IMAGE_PX[1])
@@ -2989,10 +2872,13 @@ def parse_arguments(argv=None):
         parser.error(str(exc))
     if not math.isfinite(args.rpc_wait) or args.rpc_wait <= 0:
         parser.error("--rpc-wait must be finite and positive")
-    if args.launcher:
-        if args.pitch_aim is not None and args.pitch_aim != 10.0:
-            parser.error("virtual launcher uses fixed --pitch-aim=10")
-        args.pitch_aim = 10.0
+    if args.launcher and args.pitch_aim is not None:
+        yaml_pitch_aim = bridge_gimbal_pitch_aim(args.ros_ws)
+        if yaml_pitch_aim is None or args.pitch_aim != yaml_pitch_aim:
+            parser.error("the virtual launcher is laid out for the bridge yaml's gimbal.pitch_aim "
+                         f"({yaml_pitch_aim if yaml_pitch_aim is not None else 'unreadable'}): "
+                         "--pitch-aim is for the airborne handover")
+        args.pitch_aim = None   # the bridge yaml's value: not passed, not calibrated
     if args.interactive and args.aim_only:
         parser.error("--interactive and --aim-only are mutually exclusive")
     if args.handover_phase is not None:
@@ -3005,10 +2891,8 @@ def parse_arguments(argv=None):
                          "and a finite angle in degrees")
     if not math.isfinite(args.interactive_timeout) or args.interactive_timeout <= 0:
         parser.error("--interactive-timeout must be finite and positive")
-    if not 0 < args.guidance_speed <= 80 or not 0 < args.climb_speed <= 25:
-        parser.error("guidance speed must be in (0,80], climb speed in (0,25]")
-    if not .3 <= args.turn_cap_factor <= 1:
-        parser.error("--turn-cap-factor must be in [0.3,1.0]")
+    if not 0 < args.guidance_speed <= 80:
+        parser.error("guidance speed must be in (0,80]")
     args.binary = args.binary.expanduser().resolve()
     args.eeprom = args.eeprom.expanduser().resolve()
     args.ros_ws = args.ros_ws.expanduser().resolve()

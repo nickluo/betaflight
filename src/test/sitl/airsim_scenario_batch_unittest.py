@@ -84,12 +84,13 @@ class ScenarioBatchTest(unittest.TestCase):
         self.assertEqual(argv[:2][1], str(batch.MISSION))
         for flag, value in (("--config", str(Path("profile.yaml").resolve())),
                             ("--host", "127.0.0.1"), ("--rpc-port", "41451"),
-                            ("--guidance-backend", "leso"), ("--balloon-motion", "orbit"),
+                            ("--balloon-motion", "orbit"),
                             ("--balloon-orbit-radius", "10.0"), ("--balloon-orbit-speed", "3.0"),
                             ("--guidance-speed", "60.0"), ("--launcher-release-delay", "0.5"),
                             ("--workdir", "/tmp/b/latch_r2/mission")):
             self.assertEqual(argv[argv.index(flag) + 1], value, flag)
         self.assertIn("--no-interactive", argv)                 # the profile says interactive: true
+        self.assertNotIn("--guidance-backend", argv)             # the nodes' parameters are the yaml's
         self.assertEqual(argv[-2:], ["--pitch-aim", "10"])          # --extra comes last: it can override
         hover = batch.mission_command(batch.SCENARIOS["hover"], 1, "/tmp/b", opts)
         self.assertIn("--no-launcher", hover)

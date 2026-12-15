@@ -34,9 +34,10 @@ def launcher_angles(position, target, aim_pitch_deg):
     delta = tuple(t - p for p, t in zip(position, target))
     bearing = math.atan2(delta[1], delta[0])
     elevation = math.atan2(-delta[2], math.hypot(delta[0], delta[1]))
-    # Camera AIM boresight is 90 - pitch_aim above body forward (nose-up joint
-    # deg; the bridge parameter is ROS FLU body-relative pitch -90 + pitch_aim,
-    # up = -90 deg). Not world pitch.
+    # Camera AIM boresight is 90 - pitch_aim above body forward (body-relative, the
+    # same on any mount: the pitch JOINT is that elevation minus the mount's zero
+    # elevation, e.g. -pitch_aim on the upright mount; the bridge parameter is ROS
+    # FLU body-relative pitch -90 + pitch_aim, up = -90 deg). Not world pitch.
     body_pitch = elevation - math.radians(90.0 - aim_pitch_deg)
     if abs(body_pitch) > math.radians(65):
         raise RuntimeError("target requires launcher tilt beyond 65 degrees")

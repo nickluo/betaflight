@@ -36,9 +36,8 @@ img_w: 1536
 img_h: 960
 
 guidance_speed: 40.0
-climb_speed: 20.0
-turn_cap_factor: 0.8
-rate_control_attenuation: false
+# The nodes' parameters are not set here: drone_interceptor's come from its
+# config/relative_imm_ukf_params.yaml and apm_bridge's from parameters/sitl_parameters.yaml.
 
 aim_only: false
 interactive: true

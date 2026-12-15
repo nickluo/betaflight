@@ -982,7 +982,7 @@ def mission_command(scenario, index, out_root, opts):
     flight_dir = Path(out_root) / f"{scenario.key}_r{index}"
     return [sys.executable, str(MISSION), "--config", str(Path(opts.config).resolve()),
             "--host", str(opts.host), "--rpc-port", str(opts.rpc_port),
-            "--no-interactive", "--guidance-backend", "leso", "--balloon-motion", "orbit",
+            "--no-interactive", "--balloon-motion", "orbit",
             *scenario.args, "--workdir", str(flight_dir / "mission"), *opts.extra]
 
 # --------------------------------------------------------------------------- batch

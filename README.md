@@ -246,8 +246,7 @@ source ~/workspace/fpv_ws/install/setup.bash
     --ros-ws ~/workspace/fpv_ws \
     --launch-x 100 --launch-y -30 \
     --balloon-x 0 --balloon-y 70 --balloon-z -45 \
-    --balloon-motion hover --pitch-aim -57.3 \
-    --no-rate-control-attenuation
+    --balloon-motion hover
 ```
 
 The balloon offsets are relative to the actual grounded interceptor origin.
@@ -264,7 +263,10 @@ until the balloon reaches that orbit angle (0 = the orbit point farthest from th
 takeoff site, where it crosses the line of sight at full speed) before the
 `MISSION` trigger hands control to the guidance; without a phase the trigger fires
 as soon as the hover is ready, so the takeoff's settling (6-12 s) picks the
-geometry. `--face-target` (off by default) additionally yaws the craft on the yaw
+geometry. Before the handover the runner aims the camera at the balloon's
+elevation itself (it restarts the bridge with the measured `gimbal.pitch_aim`:
+boresight 90 - pitch_aim degrees above the nose); `--pitch-aim DEG` (airborne
+handover only) fixes that line by hand instead. `--face-target` (off by default) additionally yaws the craft on the yaw
 stick until the balloon is within 3 deg of the camera axis - the ground alignment
 pointed at it before takeoff and it has moved since (handovers begin about 19 deg
 off the axis) - but that did not keep the tracker on a 16x20 px balloon, so it is
@@ -307,16 +309,21 @@ MISSION or requests OFFBOARD in that preview path. Ordinary arm/disarm edges sti
 start/stop vision. In interactive mode, unexpected vision `OFF` is reported to the
 pilot instead of being masked by a synthetic host `ON`.
 
-The per-run parameter file preserves the packaged profile, then applies the
-selected closing-speed and climb/descent ceilings, a 1.5/s climb gain,
-55/65 degree mid-course/terminal tilt limits and a 2 rad/s body-rate limit.
-The runner defaults to 20/20 m/s ceilings and turn-cap factor 0.8.
-The turn-radius governor and image-size proximity cap lower terminal speed
-below the cruise ceiling. `control.rate_control_attenuation` is
-**false** by default for Betaflight's inner rate loop; use
-`--rate-control-attenuation` for an A/B comparison. Keep `use_simulation=false`
-so normal collision detection remains active. These are simulation settings,
-not certified hardware tuning.
+The per-run parameter file is the packaged profile with only what describes
+the simulator written on top (since 2026-12-14 the runner does not tune the
+nodes): the simulator camera, a zero `imu_bias`, `controller.v_des` from
+`--guidance-speed`, the simulator balloon's width prior and aim offset, the
+diagnostics topic, and - for a scripted airborne handover - `controller.standing_start`. Everything else - climb/descent ceilings, tilt limits,
+the body-rate and turn-radius governors, the gimbal window, the guidance
+tuning - is `drone_interceptor/config/relative_imm_ukf_params.yaml`'s (the
+real machine's profile), and the bridge's, including the camera mount and the
+gimbal tracking loop, is `apm_bridge/parameters/sitl_parameters.yaml`'s. Change
+a value there, or for one run pass `--param section.key=value` (repeatable; it
+reaches the interceptor node only - bridge values such as the camera mount, the
+tracking loop or the MISSION window are changed in `sitl_parameters.yaml` itself).
+`control.rate_control_attenuation` is **false** in the profile for Betaflight's
+inner rate loop. Keep `use_simulation=false` so normal collision detection
+remains active. These are simulation settings, not certified hardware tuning.
 
 Success requires a **mission-phase common-world 3D distance <= 1 m**, followed
 by sixth-detent GPS Rescue, the craft at rest within 2 m of home when it
@@ -430,8 +437,7 @@ source ~/workspace/fpv_ws/install/setup.bash
     --ros-ws ~/workspace/fpv_ws \
     --launcher --reference-camera CineCameraActor_0 --launcher-forward 8 \
     --balloon-x 70 --balloon-y 0 --balloon-z -45 \
-    --guidance-speed 20 --climb-speed 20 --turn-cap-factor 0.8 \
-    --no-rate-control-attenuation
+    --guidance-speed 20
 ```
 
 Run this command with `--aim-only` first to check placement, pose/IMU/gravity
@@ -452,7 +458,7 @@ a moving target, add the following arguments to the Camera8 launcher command:
 `--balloon-x/y/z` specify the orbit **center** relative to the original launch
 position, not the circle's first point. Radius is in metres and orbit speed is
 the requested tangential speed in m/s. The default radius/speed are 5/1.5;
-the runner accepts positive radii up to 10 m and speeds up to 5 m/s. These
+the runner accepts finite positive radii up to 100 m and speeds up to 50 m/s. These
 bounds keep the small-area test and its geometry scan finite; they do not
 certify interception at every accepted setting.
 The target first settles at the standoff, moves to a checked circle entry point,
@@ -471,15 +477,18 @@ ends the run explicitly. This is bounded target motion, not general obstacle
 avoidance or a guarantee for arbitrary radii/speeds.
 
 While the Copter is still constrained on the platform, its turntable and pitch
-cradle continuously follow the moving target; the camera's AIM offset remains
-fixed at -10 degrees. Before MISSION, the runner requires 3 s of visual lock,
+cradle continuously follow the moving target; the camera stays on the bridge
+profile's AIM line (`gimbal.pitch_aim` = 10, i.e. the boresight 80 deg above the
+nose). Before MISSION, the runner requires 3 s of visual lock,
 camera error below 5 degrees, and independently measured target motion. Static
 mode retains the 1 s lock requirement. The platform releases only on the first
 interceptor command; it never teleports or steers the airborne interceptor.
 
 Hover and orbit use the same packaged `relative_imm_ukf_params.yaml` controller
-profile. The runner applies CLI speed/rate-attenuation limits and the direct-SITL
-attitude source; it does not select controller tuning from `balloon_motion`.
+profile, and its bridge parameters are `apm_bridge/parameters/sitl_parameters.yaml`'s.
+The runner does not tune the nodes (since 2026-12-14; see "The per-run parameter
+file" earlier in this document) and does not select controller tuning from
+`balloon_motion`.
 Target position/velocity ground truth remains confined to launcher setup and
 independent experiment scoring. Online adaptation uses measured LOS and IMU/UKF
 estimates, not the scenario's motion label.
@@ -543,8 +552,7 @@ ROS_DOMAIN_ID=78 /usr/bin/python3 src/test/sitl/airsim_intercept_mission.py \
     --ros-ws ~/workspace/fpv_ws --launcher \
     --balloon-x 70 --balloon-y 0 --balloon-z -45 \
     --balloon-motion orbit --balloon-orbit-radius 5 --balloon-orbit-speed 1.5 \
-    --guidance-speed 20 --climb-speed 20 --turn-cap-factor 0.8 \
-    --no-rate-control-attenuation
+    --guidance-speed 20
 ```
 
 The runner passes that domain to its bridge/tracker/controller children; without
@@ -618,9 +626,10 @@ make TARGET=SITL clean
 make TARGET=SITL EXTRA_FLAGS=-DSITL_ATTITUDE_DIRECT -j4
 ```
 
-The mission overlay sets `estimation.gyro_attitude_during_mission=false` to
-consume the FC attitude; the generic packaged profile keeps gyro propagation
-enabled. The runner accepts any supplied binary and does not detect its build
+This evidence needs the node to consume the FC attitude: pass
+`--param estimation.gyro_attitude_during_mission=false` (the packaged profile
+enables gyro propagation, and since 2026-12-14 the runner no longer overrides
+it). The runner accepts any supplied binary and does not detect its build
 mode. A later clean build without this flag restores the normal estimator and
 is outside the following acceptance evidence.
 
@@ -634,8 +643,7 @@ ceilings 40/20 m/s, turn-cap factor 0.8 and rate attenuation disabled:
     --ros-ws ~/workspace/fpv_ws --launcher \
     --reference-camera CineCameraActor_0 --launcher-forward 8 \
     --balloon-x 70 --balloon-y 0 --balloon-z -45 \
-    --guidance-speed 40 --climb-speed 20 --turn-cap-factor 0.8 \
-    --no-rate-control-attenuation \
+    --guidance-speed 40 --param estimation.gyro_attitude_during_mission=false \
     --balloon-motion orbit --balloon-orbit-radius 5 --balloon-orbit-speed 1.5
 ```
 
@@ -703,10 +711,12 @@ source EEPROM is not overwritten.
 The rendered-camera overlay uses capture-time bbox/LOS
 (`publish_prediction:=False`), timestamp-matched camera orientation in IMM-UKF,
 and a bounded 0.25 s relative-state prediction to the control epoch. The general
-tracker still defaults to prediction mode. The simulation gimbal uses tracking
-gain 2, maximum rate 60 deg/s, acceleration 180 deg/s², filter 0.12 s, and
-`tracking_rate_feedforward=0`; body-motion stabilization remains active.
-Other gimbal profiles retain the default rate-feedforward gain of 1. A sustained
+tracker still defaults to prediction mode. The simulation gimbal flies the
+tracking loop of `apm_bridge/parameters/sitl_parameters.yaml` - the vehicle's
+since 2026-12-14: gain 2, maximum rate 600 deg/s, acceleration 900 deg/s²,
+filter 0.12 s, rate feed-forward 1; body-motion stabilization remains active.
+The runner overlays no gimbal value in the profile file (an airborne handover's
+AIM line goes to the bridge as a launch argument). A sustained
 large mid-course boresight error terminates the test and requests Rescue rather
 than allowing continued blind flight; this scoring/safety check does not steer
 the controller using ground truth. Near-pass camera error can grow as the target
@@ -946,9 +956,10 @@ firmware: rebuild with `make TARGET=SITL` after changing it; no UE restart is
 needed.
 
 The generated base, pedestal, turntable, saddle and pitch cradle use existing UE
-cube meshes with measured unit-size normalization. AIM is fixed at
-`pitch-aim=-10`: the camera requests 80 degrees relative to the body, and the
-launcher turns/tilts the body to align that boresight with the target. The
+cube meshes with measured unit-size normalization. AIM is the bridge
+profile's `gimbal.pitch_aim` (`apm_bridge/parameters/sitl_parameters.yaml`; 10 =
+the camera requests 80 degrees above the body nose), and the launcher turns and
+tilts the body to align that boresight with the target. The
 virtual joint's 85-degree limit and simulated 65-degree arming allowance are
 **SITL only**, not changes to the hardware model's default mechanical limits.
 
@@ -960,8 +971,10 @@ centered under the original mounted launch/home position, not the displaced pivo
 This platform path starts `MISSION` on the mount
 instead of using the legacy 4 m hover handover.
 
-The launcher-specific bridge profile allows MISSION gimbal stabilization before
-airborne confirmation. The AirSim gimbal retains a world-referenced boresight
+The simulator bridge profile (`apm_bridge/parameters/sitl_parameters.yaml`, with
+`gimbal.mission_on_ground: true`) allows MISSION gimbal stabilization before
+airborne confirmation; since 2026-12-14 it is the only bridge profile the runner
+launches, launcher or not. The AirSim gimbal retains a world-referenced boresight
 through body motion. The tracker discards repeated/out-of-order prediction
 timestamps instead of resetting a valid LOS, and the image-capture cache isolates
 different cameras and image request types. The interception profile uses
@@ -969,7 +982,8 @@ short-horizon IMU axial-speed aiding and disables noisy augmented-PN acceleratio
 feed-forward; no target ground truth is fed into guidance.
 
 The high-speed profile adds coordinated stopping rather than simply increasing
-the two speed ceilings:
+the two speed ceilings (historical: the 2026-10-14 profile; the packaged yaml
+has moved on since, its own comments are current):
 
 - `controller.vertical_brake_accel=6` and `vertical_brake_delay=0.5` bound the
   vertical reference by `v*delay + v*v/(2*accel) <= abs(dz)`.
@@ -1051,7 +1065,10 @@ made fresh upward-facing contact on the home saddle, and auto-disarmed. No
 non-target engagement collision was recorded in this final matrix. Earlier
 failed debug trials remain failures and are not included as passes.
 Repeat the command above with both speed arguments set to 25 for the second
-validated ceiling pair; the rest of the profile is identical.
+validated ceiling pair; the rest of the profile is identical. (Historical
+command of 2026-10-14: the runner's only speed argument today is
+`--guidance-speed`; the climb and sink ceilings are `physics.v_climb` / `physics.v_descent` in the
+packaged yaml.)
 
 These numbers distinguish **configured speed ceilings** from **measured speed**.
 The short 45 m climb includes acceleration and terminal braking; these tests

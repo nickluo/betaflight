@@ -564,7 +564,7 @@ class InterceptMissionTest(unittest.TestCase):
         test.client = Mock()
         test.client.simGetGroundTruthKinematics.return_value = SimpleNamespace(
             position=airsim.Vector3r(52, 36, -43.5), linear_velocity=airsim.Vector3r(),
-            orientation=airsim.Quaternionr(0, 0, 0, 1))
+            angular_velocity=airsim.Vector3r(), orientation=airsim.Quaternionr(0, 0, 0, 1))
         test.client.simGetObjectPose.return_value = airsim.Pose(airsim.Vector3r(60, 36, -45))
         self.assertEqual(test.gt(mission.TARGET)["pos"], (60, 36, -45))
 
@@ -572,7 +572,8 @@ class InterceptMissionTest(unittest.TestCase):
         test = self.make_mission()
         test.client = Mock()
         test.client.simGetGroundTruthKinematics.return_value = SimpleNamespace(
-            linear_velocity=airsim.Vector3r(), orientation=airsim.Quaternionr(0, 0, 0, 1))
+            linear_velocity=airsim.Vector3r(), angular_velocity=airsim.Vector3r(),
+            orientation=airsim.Quaternionr(0, 0, 0, 1))
         test.client.simGetObjectPose.return_value = airsim.Pose(airsim.Vector3r(math.nan, 0, 0))
         with self.assertRaisesRegex(RuntimeError, "invalid AirSim ground truth"):
             test.gt()
@@ -2669,6 +2670,215 @@ class InterceptMissionTest(unittest.TestCase):
             phase = balloon_at(pos, (0, 0, 0))
             self.assertAlmostEqual(phase["horizontal_distance_m"], math.hypot(*pos[:2]))
             self.assertEqual((phase["motion"], phase["ready_speed_m_s"]), ("hover", 0.0))
+
+
+class HandHeldLaunchMissionTest(unittest.TestCase):
+    """The mission's part of a hand-held launch: its options, the launch-time checks it relaxes
+    by exactly the hand's offset, and the launch conditions it records."""
+
+    def make_mission(self):
+        return mission.InterceptMission(SimpleNamespace())
+
+    def parse_config(self, text, overrides=()):
+        with tempfile.TemporaryDirectory() as directory:
+            directory = Path(directory)
+            binary, eeprom = directory / "sitl.elf", directory / "eeprom.bin"
+            binary.touch()
+            eeprom.touch()
+            config = directory / "mission.yaml"
+            config.write_text(f"binary: {binary}\neeprom: {eeprom}\n{text}")
+            return mission.parse_arguments(["--config", str(config), *overrides])
+
+    def held(self, up=9.0, left=3.5, roll=19.0, tremor=0.0):
+        return mission.HandHeldLaunch(up, left, roll, tremor, seed=1)
+
+    def test_handheld_options_need_the_launcher_and_stay_in_range(self):
+        def exit_code(text):
+            with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as error:
+                self.parse_config(text)
+            return error.exception.code
+
+        for text in ("handheld_launcher: true",                        # a hand holds the launcher
+                     "launcher: true\nhandheld_target_up: 9.0",        # values without the hand
+                     "launcher: true\nhandheld_seed: 3",
+                     "launcher: true\nhandheld_launcher: true\nhandheld_target_up: 20",
+                     "launcher: true\nhandheld_launcher: true\nhandheld_target_left: -12",
+                     "launcher: true\nhandheld_launcher: true\nhandheld_roll: 40",
+                     "launcher: true\nhandheld_launcher: true\nhandheld_tremor: -1",
+                     "launcher: true\nhandheld_launcher: true\nhandheld_seed: -2"):
+            with self.subTest(text=text):
+                self.assertEqual(exit_code(text), 2)
+        args = self.parse_config("launcher: true\nhandheld_launcher: true\nhandheld_target_up: 7.3\n"
+                                 "handheld_target_left: 0.6\nhandheld_roll: 0\nhandheld_tremor: 2.5\n"
+                                 "handheld_seed: 4")
+        self.assertTrue(args.handheld_launcher)
+        self.assertEqual((args.handheld_target_up, args.handheld_target_left, args.handheld_roll,
+                          args.handheld_tremor, args.handheld_seed), (7.3, 0.6, 0.0, 2.5, 4))
+        # nothing given: the hand is HandHeldLaunch's own defaults (the first real launch's)
+        defaults = self.parse_config("launcher: true\nhandheld_launcher: true")
+        self.assertEqual((defaults.handheld_target_up, defaults.handheld_target_left,
+                          defaults.handheld_roll, defaults.handheld_tremor, defaults.handheld_seed),
+                         (None, None, None, None, None))
+        edges = self.parse_config("launcher: true\nhandheld_launcher: true\nhandheld_target_up: -15\n"
+                                  "handheld_target_left: 10\nhandheld_roll: -30\nhandheld_tremor: 0\n"
+                                  "handheld_seed: 0")
+        self.assertEqual((edges.handheld_target_up, edges.handheld_tremor), (-15.0, 0.0))
+        with contextlib.redirect_stderr(io.StringIO()):
+            args = mission.parse_arguments(["--binary", str(Path(mission.__file__)), "--eeprom",
+                                            str(Path(mission.__file__)), "--config",
+                                            str(Path(mission.__file__).with_suffix(".yaml")),
+                                            "--no-interactive", "--handheld-launcher",
+                                            "--no-handheld-launcher"])
+        self.assertFalse(args.handheld_launcher)             # switched off again on the command line
+
+    @patch.object(mission.time, "sleep")
+    @patch.object(mission.time, "monotonic", side_effect=itertools.count(1))
+    def test_a_held_launch_leaves_the_estimator_on_the_crafts_own_heading(self, _clock, _sleep):
+        # The craft is yawed 30 deg off the balloon because the hand rolls it; the estimator
+        # agreeing with the craft is what matters, and nothing is pushed.
+        test = self.make_mission()
+        test.launcher = SimpleNamespace(handheld=self.held(), yaw=math.radians(30), pitch=0.0,
+                                        attitude_deg=lambda: (19.0, -50.0, 30.0))
+        test.imu_yaw_math = Mock(return_value=31.0)
+        test.gt = Mock(side_effect=[{"pos": (70.0, 0.0, -45.0)}, {"pos": (0.0, 0.0, 0.0)}])
+        test.rc = Mock()
+        test.post_arm_yaw_check()
+        test.rc.set.assert_not_called()
+
+    @patch.object(mission.time, "sleep")
+    @patch.object(mission.time, "monotonic", side_effect=itertools.count(1))
+    def test_an_auto_aiming_launch_still_corrects_towards_the_balloon(self, _clock, _sleep):
+        test = self.make_mission()
+        test.launcher = SimpleNamespace(handheld=None, yaw=math.radians(30), pitch=0.0)
+        test.imu_yaw_math = Mock(return_value=31.0)
+        test.gt = Mock(side_effect=[{"pos": (70.0, 0.0, -45.0)}, {"pos": (0.0, 0.0, 0.0)}])
+        test.rc = Mock()
+        with self.assertRaisesRegex(RuntimeError, "post-arm yaw correction failed"):
+            test.post_arm_yaw_check()
+        test.rc.set.assert_called()
+
+    def lock_test(self, launcher, camera_error):
+        test = self.make_mission()
+        test.args = SimpleNamespace(balloon_motion="hover")
+        test.ros_iface = Mock(tracker_state=2)
+        test.capture_png = Mock()
+        test.calibrate_visual_target = Mock()
+        test.launcher = launcher
+        test.sample = Mock(return_value={"target_pos": (70.0, 0.0, -45.0), "target_vel": (0.0, 0.0, 0.0),
+                                         "camera_error_deg": camera_error})
+        return test
+
+    @patch.object(mission.time, "sleep")
+    @patch.object(mission.time, "monotonic", side_effect=itertools.count(1, .25))
+    def test_the_lock_accepts_the_balloon_where_the_hand_holds_it(self, _clock, _sleep):
+        offset = math.hypot(9.0, 3.5)
+        test = self.lock_test(SimpleNamespace(handheld=self.held(), yaw=0.0, pitch=-.8), offset + 4.0)
+        test.start_tracking()
+        self.assertIn("prelaunch_tracking", test.report["phases"])
+        # well beyond the hand's offset, the same flight is refused
+        test = self.lock_test(SimpleNamespace(handheld=self.held(), yaw=0.0, pitch=-.8), offset + 10.0)
+        with self.assertRaisesRegex(RuntimeError, "tracking/aim readiness failed"):
+            test.start_tracking()
+        # and an auto-aiming launcher keeps its 5 deg
+        test = self.lock_test(SimpleNamespace(handheld=None, yaw=0.0, pitch=-.8), offset + 4.0)
+        with self.assertRaisesRegex(RuntimeError, "tracking/aim readiness failed"):
+            test.start_tracking()
+
+    @patch.object(mission.time, "sleep")
+    def test_the_launch_conditions_are_recorded_with_the_release(self, _sleep):
+        test = self.make_mission()
+        test.rc = Mock(error=None)
+        test.ros_iface = Mock(control_sequence=1)
+        test.ros_iface.trigger_seen.side_effect = [False, True]
+        test.ros_iface.target_los = SimpleNamespace(
+            header=SimpleNamespace(frame_id="camera_flu"),
+            twist=SimpleNamespace(linear=(0.0, -math.radians(9.0), math.radians(3.5))))
+        test.launcher = Mock(released=False, held_rate_rms_dps=Mock(return_value=(2.9, 3.1, 3.0)))
+        test.launcher.release.side_effect = lambda: setattr(test.launcher, "released", True)
+        test.last_state = {"camera_error_deg": 9.8, "rpy": (19.0, -50.3, 4.3),
+                           "omega": (0.01, 0.02, -0.03)}
+        result = {}
+        test.pulse_rc_trigger("MISSION", on_poll=lambda: test.release_launcher_on_command(0, 0, result))
+        conditions = result["launch_conditions"]
+        self.assertAlmostEqual(conditions["camera_error_deg"], 9.8)
+        self.assertEqual(conditions["truth_rpy_deg"], (19.0, -50.3, 4.3))
+        self.assertAlmostEqual(conditions["truth_angular_velocity_dps"][2], math.degrees(-0.03))
+        self.assertEqual(conditions["held_rate_rms_dps"], (2.9, 3.1, 3.0))
+        self.assertAlmostEqual(conditions["tracker_up_deg"], 9.0)      # -pitch: up is negative pitch
+        self.assertAlmostEqual(conditions["tracker_left_deg"], 3.5)
+
+    def test_a_lost_tracker_leaves_the_image_angles_out_of_the_record(self):
+        test = self.make_mission()
+        test.launcher = None
+        self.assertEqual(test.launch_conditions(), {
+            "camera_error_deg": None, "truth_rpy_deg": None, "truth_angular_velocity_dps": None,
+            "held_rate_rms_dps": None, "sway_rate_rms_dps": None})
+        test.ros_iface = SimpleNamespace(target_los=SimpleNamespace(
+            header=SimpleNamespace(frame_id=""), twist=SimpleNamespace(linear=(0, 0, 0))))
+        self.assertNotIn("tracker_up_deg", test.launch_conditions())
+
+    def test_the_tracker_angles_come_from_the_message_the_tracker_publishes(self):
+        # TwistStamped carries geometry_msgs/Vector3, which is not a tuple: reading it as one
+        # would silently drop the image angles from every real flight's record.
+        vector = SimpleNamespace(x=0.1, y=-math.radians(9.0), z=math.radians(3.5))
+        test = self.make_mission()
+        test.launcher = None
+        test.ros_iface = SimpleNamespace(target_los=SimpleNamespace(
+            header=SimpleNamespace(frame_id="camera_flu"), twist=SimpleNamespace(linear=vector)))
+        conditions = test.launch_conditions()
+        self.assertAlmostEqual(conditions["tracker_up_deg"], 9.0)
+        self.assertAlmostEqual(conditions["tracker_left_deg"], 3.5)
+
+    def test_the_release_records_the_launch_as_it_was_held(self):
+        # The MISSION trigger hands the gimbal to the balloon and the held offset decays before
+        # the release ~0.5 s later: the record is the snapshot taken while still held.
+        test = self.make_mission()
+        test.rc = Mock(error=None)
+        test.ros_iface = Mock(control_sequence=1)
+        test.ros_iface.trigger_seen.side_effect = [False, True]
+        test.launcher = Mock(released=False)
+        test.launcher.release.side_effect = lambda: setattr(test.launcher, "released", True)
+        test.held_conditions = {"camera_error_deg": 9.66, "truth_rpy_deg": (19.0, -52.0, -4.0),
+                                "tracker_up_deg": 9.0, "tracker_left_deg": 3.5}
+        test.last_state = {"camera_error_deg": 3.4, "rpy": (2.0, -49.0, -6.0)}
+        result = {}
+        with patch.object(mission.time, "sleep"):
+            test.pulse_rc_trigger("MISSION",
+                                  on_poll=lambda: test.release_launcher_on_command(0, 0, result))
+        self.assertEqual(result["launch_conditions"], test.held_conditions)
+
+    @patch.object(mission.time, "sleep")
+    @patch.object(mission.time, "monotonic", side_effect=itertools.count(1, .25))
+    def test_the_lock_gives_a_rough_hand_room_for_its_sway(self, _clock, _sleep):
+        rough = mission.HandHeldLaunch(9.0, 3.5, 19.0, 15.0, seed=1)
+        test = self.lock_test(SimpleNamespace(handheld=rough, yaw=0.0, pitch=-.8), 18.0)
+        test.start_tracking()                       # 9.66 + 5 + 15, capped at 20
+        self.assertIn("prelaunch_tracking", test.report["phases"])
+        test = self.lock_test(SimpleNamespace(handheld=rough, yaw=0.0, pitch=-.8), 21.0)
+        with self.assertRaisesRegex(RuntimeError, "tracking/aim readiness failed"):
+            test.start_tracking()
+
+    @patch.object(mission.time, "sleep")
+    @patch.object(mission.time, "monotonic", side_effect=itertools.count(1))
+    def test_a_swaying_craft_is_judged_by_its_mean_heading(self, _clock, _sleep):
+        # The FC's estimate sways with the craft (it is the craft): only its mean is the
+        # estimator's error, and a single sample must not pass a 7 deg mistake.
+        test = self.make_mission()
+        test.launcher = SimpleNamespace(handheld=self.held(tremor=3.0), yaw=math.radians(30),
+                                        pitch=0.0)
+        test.gt = Mock(side_effect=lambda name=None: {
+            "pos": (70.0, 0.0, -45.0) if name == mission.TARGET else (0.0, 0.0, 0.0)})
+        samples = itertools.cycle([33.0, 27.0, 31.0, 29.0, 30.0])
+        test.imu_yaw_math = Mock(side_effect=lambda: next(samples))
+        test.rc = Mock()
+        test.post_arm_yaw_check()
+        test.rc.set.assert_not_called()
+        # a mean 7 deg off the held heading is corrected, however the sway moves it
+        samples = itertools.cycle([39.0, 36.0, 38.0, 35.0, 37.0])
+        test.imu_yaw_math = Mock(side_effect=lambda: next(samples))
+        with self.assertRaisesRegex(RuntimeError, "post-arm yaw correction failed"):
+            test.post_arm_yaw_check()
+        test.rc.set.assert_called()
 
 
 if __name__ == "__main__":

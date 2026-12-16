@@ -3,9 +3,14 @@
 
 The launcher constrains the Copter only while mounted. After release, AirSim
 physics and Betaflight alone drive the vehicle; the pad levels for return.
+
+With a HandHeldLaunch it is held by a person instead of its auto-aim: the
+balloon is kept off the image centre, the craft is rolled and the hand sways.
 """
 
+import collections
 import math
+import random
 import threading
 import time
 
@@ -44,6 +49,130 @@ def launcher_angles(position, target, aim_pitch_deg):
     return bearing, body_pitch, elevation
 
 
+class HandHeldLaunch:
+    """A person holding the launcher instead of its auto-aim.
+
+    The balloon is kept off the image centre (target_up_deg above it, target_left_deg to its
+    left), the craft is rolled by roll_deg and the hand sways: tremor_dps is the rms angular
+    rate of that sway per axis. The two hand-held launches of 2026-12-11 began 9.0 deg up and
+    3.5 deg left with the craft rolled 19 deg, and 7.3 up and 0.6 left unrolled; the gyro rms
+    while they were being aimed was 1.2-4.2 deg/s, with peaks of 6-16 deg/s.
+    """
+
+    # Sway bands: (lowest, highest) frequency in Hz and the share of the rate power in it. Most
+    # of the power is slow, as a hand's is: a degree or two of wander, not a buzz.
+    BANDS = ((.15, .4, .6), (.5, 1.2, .3), (2., 5., .1))
+    TARGET_UP_DEG = 9.0
+    TARGET_LEFT_DEG = 3.5
+    ROLL_DEG = 19.0
+    TREMOR_DPS = 3.0
+
+    def __init__(self, target_up_deg=None, target_left_deg=None, roll_deg=None, tremor_dps=None,
+                 seed=None):
+        # None is "not given": the mission's options default to None so it can tell an option
+        # set without --handheld-launcher from one left alone.
+        self.target_up_deg = float(self.TARGET_UP_DEG if target_up_deg is None else target_up_deg)
+        self.target_left_deg = float(self.TARGET_LEFT_DEG if target_left_deg is None else target_left_deg)
+        self.roll_deg = float(self.ROLL_DEG if roll_deg is None else roll_deg)
+        self.tremor_dps = float(self.TREMOR_DPS if tremor_dps is None else tremor_dps)
+        if not all(math.isfinite(v) for v in (self.target_up_deg, self.target_left_deg,
+                                              self.roll_deg, self.tremor_dps)) or self.tremor_dps < 0:
+            raise ValueError("hand-held launcher angles must be finite and the tremor not negative")
+        # None: every flight sways differently; the seed that was drawn is kept for a replay.
+        self.seed = random.SystemRandom().randrange(1 << 30) if seed is None else int(seed)
+        rng = random.Random(self.seed)
+        rms = math.radians(self.tremor_dps)
+        self.terms = []
+        for _ in range(3):                       # roll, pitch, yaw
+            axis = []
+            for low, high, share in self.BANDS:
+                frequency = rng.uniform(low, high)
+                # A sine of rate amplitude A*w has rms A*w/sqrt(2): give the band its share.
+                axis.append((2 * math.pi * frequency, math.sqrt(2 * share) * rms / (2 * math.pi * frequency),
+                             rng.uniform(0, 2 * math.pi)))
+            self.terms.append(tuple(axis))
+        self.terms = tuple(self.terms)
+
+    def sway(self, t):
+        """(roll, pitch, yaw) the hand adds `t` seconds after aiming began (rad)."""
+        return tuple(sum(a * math.sin(w * t + p) for w, a, p in axis) for axis in self.terms)
+
+    def target_offset_deg(self):
+        """Angle between the camera axis and the balloon while held."""
+        return math.hypot(self.target_up_deg, self.target_left_deg)
+
+    def description(self):
+        return {"target_up_deg": self.target_up_deg, "target_left_deg": self.target_left_deg,
+                "roll_deg": self.roll_deg, "tremor_dps": self.tremor_dps, "seed": self.seed}
+
+
+def image_position(yaw, pitch, roll, direction, aim_pitch_deg):
+    """(up, left) angles in rad at which the unit NED `direction` appears in the image of the
+    AIM-line camera carried by a craft at (yaw, pitch, roll). The camera is the craft turned
+    90 - aim_pitch_deg nose-up: its boresight is that far above the nose, its right is the
+    craft's right and its down points aim_pitch_deg below the nose (its top, aim_pitch_deg
+    behind the nose: the camera right side up, looking up)."""
+    q = quaternion_rpy(roll, pitch, yaw)
+    x, y, z = rotate(airsim.Quaternionr(-q.x_val, -q.y_val, -q.z_val, q.w_val), direction)
+    a = math.radians(aim_pitch_deg)
+    across, down = x * math.sin(a) - z * math.cos(a), x * math.cos(a) + z * math.sin(a)
+    return (math.atan2(-down, math.hypot(across, y)), math.atan2(-y, across))
+
+
+def held_attitude(direction, aim_pitch_deg, up, left, roll):
+    """(yaw, pitch, roll) of a craft whose AIM-line camera shows `direction` (unit NED, craft to
+    balloon) `up` above and `left` left of the image centre while the craft is rolled `roll`
+    (angles in rad). The camera has one axis: its boresight is fixed in the craft's symmetry
+    plane, 90 - aim_pitch_deg above the nose, and turns with the craft's roll and yaw, so a
+    roll swings it sideways (19 deg of roll: 24 deg of azimuth at the acceptance geometry) and
+    the craft has to be yawed and pitched to keep the balloon where the hand holds it."""
+    a = math.radians(aim_pitch_deg)
+    # The balloon as the camera has to show it (x boresight, y right, z down), in the craft's axes.
+    x = math.cos(up) * math.cos(left) * math.sin(a) - math.sin(up) * math.cos(a)
+    y = -math.cos(up) * math.sin(left)
+    z = -math.cos(up) * math.cos(left) * math.cos(a) - math.sin(up) * math.sin(a)
+    # craft = Rz(yaw) * Ry(pitch) * Rx(roll), so undo the roll first, then pitch, then yaw.
+    v = (x, y * math.cos(roll) - z * math.sin(roll), y * math.sin(roll) + z * math.cos(roll))
+    # Yaw does not change a vertical component, so pitch alone must give `v` the balloon
+    # direction's: two pitches do (the other one flies away from the balloon), then the yaw.
+    reach = math.hypot(v[0], v[2])
+    if reach < 1e-9 or abs(direction[2]) > reach * (1 + 1e-9):
+        raise RuntimeError(f"a craft rolled {math.degrees(roll):.0f} deg cannot show a balloon "
+                           f"{math.degrees(math.atan2(-direction[2], math.hypot(*direction[:2]))):.0f} deg "
+                           "up where asked")
+    turn = math.atan2(v[0], v[2])
+    around = math.acos(max(-1.0, min(1.0, direction[2] / reach)))
+    level = (math.atan2(-direction[2], math.hypot(*direction[:2]))
+             - math.radians(90.0 - aim_pitch_deg))
+    pitch = min((-turn + sign * around for sign in (1, -1)),
+                key=lambda p: abs(math.remainder(p - level, 2 * math.pi)))
+    # One turn has two pitch representations; the guard and the ramp need the one near the
+    # level attitude (Ry(theta + 2*pi) is the same rotation, but +302 deg is not a pitch).
+    pitch = level + math.remainder(pitch - level, 2 * math.pi)
+    ahead = v[0] * math.cos(pitch) + v[2] * math.sin(pitch)
+    yaw = math.remainder(math.atan2(direction[1], direction[0]) - math.atan2(v[1], ahead), 2 * math.pi)
+    shown = image_position(yaw, pitch, roll, direction, aim_pitch_deg)
+    if max(abs(s - w) for s, w in zip(shown, (up, left))) > 1e-6:
+        raise RuntimeError("hand-held attitude does not show the balloon where it was asked")
+    return yaw, pitch, roll
+
+
+def held_angles(position, target, aim_pitch_deg, hand):
+    """launcher_angles() for a hand-held launcher: (yaw, pitch, roll).
+
+    The limit is the launcher's tilt - what the craft's arming checks see (small_angle) - not
+    its pitch alone: roll adds to it, acos(cos(pitch)*cos(roll))."""
+    delta = tuple(t - p for p, t in zip(position, target))
+    direction = tuple(v / math.hypot(*delta) for v in delta)
+    yaw, pitch, roll = held_attitude(direction, aim_pitch_deg, math.radians(hand.target_up_deg),
+                                     math.radians(hand.target_left_deg), math.radians(hand.roll_deg))
+    tilt = math.acos(max(-1.0, min(1.0, math.cos(pitch) * math.cos(roll))))
+    if tilt > math.radians(65):
+        raise RuntimeError(f"target requires a launcher tilt of {math.degrees(tilt):.1f} degrees, "
+                           "beyond 65")
+    return yaw, pitch, roll
+
+
 def move_actor(client, name, pose):
     if client.simSetObjectPose(name, pose, True):
         return
@@ -72,11 +201,16 @@ class AirsimLauncher:
     SADDLE_HEIGHT = .55
 
     def __init__(self, client, host, port, reference_camera="CineCameraActor_0", forward=8.0,
-                 aim_pitch_deg=10.0):
+                 aim_pitch_deg=10.0, handheld=None):
         self.client = client
         self.host, self.port = host, port
         self.reference_camera = reference_camera
         self.aim_pitch_deg = aim_pitch_deg
+        self.handheld = handheld
+        # A swaying hand has to be followed faster than its 0.15-5 Hz for the simulator to see it.
+        self.period = .025 if handheld is not None and handheld.tremor_dps > 0 else .05
+        self.rate_window = collections.deque(maxlen=max(2, round(5.0 / self.period)))
+        self.sway_window = collections.deque(maxlen=max(2, round(5.0 / self.period)))
         self.anchor = client.simGetObjectPose(reference_camera)
         p, q = self.anchor.position, self.anchor.orientation
         if not all(math.isfinite(v) for v in
@@ -95,6 +229,11 @@ class AirsimLauncher:
         self.position = None
         self.yaw = self.heading
         self.pitch = 0.0
+        self.roll = 0.0
+        self.commanded = (0.0, 0.0, self.heading)     # (roll, pitch, yaw) last given to the simulator
+        self.sway_clock = None
+        self.sway_origin = None
+        self.previous_sway = None
         self.thread = None
         self.stop_event = threading.Event()
         self.error = None
@@ -162,13 +301,30 @@ class AirsimLauncher:
         now = time.monotonic()
         dt = .05 if self.last_aim_time is None else max(.001, min(.1, now-self.last_aim_time))
         self.last_aim_time = now
-        desired_yaw, desired_pitch, _ = launcher_angles(self.position, target, self.aim_pitch_deg)
-        old_yaw, old_pitch = self.yaw, self.pitch
+        if self.sway_clock is None:
+            self.sway_clock = now
+        sway = self.handheld.sway(now-self.sway_clock) if self.handheld is not None else (0, 0, 0)
+        if self.sway_origin is None:
+            # The hand's sway is a displacement from where it holds the launcher: it starts where
+            # the hand is, not with a one-frame jump from the level pose build() set.
+            self.sway_origin = sway
+        sway = tuple(s - o for s, o in zip(sway, self.sway_origin))
+        desired_roll = 0.0
+        if self.handheld is None:
+            desired_yaw, desired_pitch, _ = launcher_angles(self.position, target, self.aim_pitch_deg)
+        else:
+            desired_yaw, desired_pitch, desired_roll = held_angles(
+                self.position, target, self.aim_pitch_deg, self.handheld)
         limit = math.radians(20) * dt
-        yaw_error = math.atan2(math.sin(desired_yaw-old_yaw), math.cos(desired_yaw-old_yaw))
+        yaw_error = math.atan2(math.sin(desired_yaw-self.yaw), math.cos(desired_yaw-self.yaw))
         self.yaw += max(-limit, min(limit, yaw_error))
-        self.pitch += max(-limit, min(limit, desired_pitch-old_pitch))
-        q = quaternion_rpy(0, self.pitch, self.yaw)
+        self.pitch += max(-limit, min(limit, math.remainder(desired_pitch-self.pitch, 2 * math.pi)))
+        self.roll += max(-limit, min(limit, math.remainder(desired_roll-self.roll, 2 * math.pi)))
+        # The sway is the hand's, on top of where the hand holds the launcher; the tray and the
+        # saddle, and so the craft, swing with it about the pivot. The launcher's own tilt limit
+        # holds for the swayed attitude too: the craft could not be armed past it.
+        shown = self._within_tilt((self.roll+sway[0], self.pitch+sway[1], self.yaw+sway[2]))
+        q = quaternion_rpy(*shown)
         offset = rotate(q, (0, 0, -self.MOUNT_OFFSET))
         old_position = self.position
         self.position = tuple(p+d for p, d in zip(self.pivot, offset))
@@ -183,12 +339,79 @@ class AirsimLauncher:
         state.position = airsim.Vector3r(*local)
         state.orientation = q
         state.linear_velocity = airsim.Vector3r(*( (p-o)/dt for p, o in zip(self.position, old_position)))
-        pitch_rate, yaw_rate = (self.pitch-old_pitch)/dt, (self.yaw-old_yaw)/dt
-        state.angular_velocity = airsim.Vector3r(-yaw_rate * math.sin(self.pitch),
-                                                pitch_rate, yaw_rate * math.cos(self.pitch))
+        roll_rate, pitch_rate, yaw_rate = ((s-o)/dt for s, o in zip(shown, self.commanded))
+        self.commanded = shown
+        # ZYX Euler rates to body rates; with no roll it is the yaw/pitch platform's own.
+        roll, pitch = shown[:2]
+        state.angular_velocity = airsim.Vector3r(
+            roll_rate - yaw_rate * math.sin(pitch),
+            pitch_rate * math.cos(roll) + yaw_rate * math.sin(roll) * math.cos(pitch),
+            -pitch_rate * math.sin(roll) + yaw_rate * math.cos(roll) * math.cos(pitch))
         state.linear_acceleration = airsim.Vector3r()
         state.angular_acceleration = airsim.Vector3r()
         client.simSetKinematics(state, True, vehicle_name=self.VEHICLE)
+        self.rate_window.append((state.angular_velocity.x_val, state.angular_velocity.y_val,
+                                 state.angular_velocity.z_val))
+        # The hand's own share of that rate (without the platform following the balloon), for
+        # checking that the hand actually swayed.
+        previous, self.previous_sway = self.previous_sway, sway
+        if previous is not None:
+            euler = tuple((s - p) / dt for s, p in zip(sway, previous))
+            roll, pitch = shown[:2]
+            self.sway_window.append((euler[0] - euler[2] * math.sin(pitch),
+                                     euler[1] * math.cos(roll) + euler[2] * math.sin(roll) * math.cos(pitch),
+                                     -euler[1] * math.sin(roll) + euler[2] * math.cos(roll) * math.cos(pitch)))
+
+    def _within_tilt(self, shown):
+        """`shown` (roll, pitch, yaw) with the hand's sway clipped where it would take the
+        launcher past its tilt limit: the craft's arming check (small_angle) sees the swayed
+        attitude, and a single instant past the limit can refuse the arming. Inside the limit
+        the sway is the hand's, untouched."""
+        limit = math.radians(65)
+
+        def tilt(angles):
+            return math.acos(max(-1.0, min(1.0, math.cos(angles[1]) * math.cos(angles[0]))))
+
+        if tilt(shown) <= limit:
+            return shown
+        base = (self.roll, self.pitch, self.yaw)
+        delta = tuple(s - b for s, b in zip(shown, base))
+        low, high = 0.0, 1.0
+        for _ in range(24):
+            k = (low + high) / 2
+            if tilt(tuple(b + k * d for b, d in zip(base, delta))) <= limit:
+                low = k
+            else:
+                high = k
+        return tuple(b + low * d for b, d in zip(base, delta))
+
+    def target_offset_deg(self):
+        """Angle between the camera axis and the balloon while mounted (0: the auto-aim's)."""
+        return self.handheld.target_offset_deg() if self.handheld is not None else 0.0
+
+    def attitude_deg(self):
+        """(roll, pitch, yaw) last given to the craft, deg: the hand's sway included, which is
+        what the craft itself then has (self.pitch and self.yaw are where the launcher is held)."""
+        return tuple(math.degrees(v) for v in self.commanded)
+
+    def held_rate_rms_dps(self):
+        """rms body angular velocity per axis (deg/s) over the last five seconds of aiming: the
+        sway of a hand-held launcher, or the auto-aim following its balloon. None before it moved."""
+        return self._rms_dps(self.rate_window)
+
+    def sway_rate_rms_dps(self):
+        """The hand's own rms body rate per axis (deg/s) over the last five seconds, without the
+        platform following the balloon: what --handheld-tremor asks for. None when held still."""
+        return self._rms_dps(self.sway_window)
+
+    @staticmethod
+    def _rms_dps(window):
+        # A copy: the aiming thread appends to the deque while the launcher's caller reads it.
+        samples = tuple(window)
+        if len(samples) < 2:
+            return None
+        return tuple(math.degrees(math.sqrt(sum(r[i]*r[i] for r in samples) / len(samples)))
+                     for i in range(3))
 
     def start_aiming(self):
         def hold():
@@ -197,7 +420,7 @@ class AirsimLauncher:
                 while not self.stop_event.is_set():
                     p = client.simGetObjectPose(self.TARGET).position
                     self.aim_at((p.x_val, p.y_val, p.z_val), client)
-                    self.stop_event.wait(.05)
+                    self.stop_event.wait(self.period)
             except Exception as exc:
                 self.error = exc
             finally:
@@ -234,4 +457,5 @@ class AirsimLauncher:
                 "pivot_world_ned_m": self.pivot, "mounted_world_ned_m": self.position,
                 "vehicle_spawn_offset_ned_m": self.spawn_offset,
                 "yaw_deg": math.degrees(self.yaw), "pitch_deg": math.degrees(self.pitch),
-                "pitch_aim_deg": self.aim_pitch_deg}
+                "roll_deg": math.degrees(self.roll), "pitch_aim_deg": self.aim_pitch_deg,
+                "handheld": self.handheld.description() if self.handheld is not None else None}

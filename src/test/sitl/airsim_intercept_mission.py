@@ -62,7 +62,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import airsim_control_test as control  # noqa: E402  (MspClient, RcStream, provision, ...)
 import sitl_joystick as joystick  # noqa: E402
 from airsim_rescue_profile import SIM_RESCUE_CONFIG, ReturnFlightMetrics  # noqa: E402
-from airsim_launcher import AirsimLauncher, quaternion_rpy, rotate  # noqa: E402
+from airsim_launcher import AirsimLauncher, HandHeldLaunch, quaternion_rpy, rotate  # noqa: E402
 from airsim_balloon_target import park_target, validate_motion  # noqa: E402
 
 # Must precede the rclpy import: rmw can latch ROS_DOMAIN_ID when the library
@@ -759,7 +759,8 @@ class InterceptMission:
                                       1 - 2 * (q.y_val ** 2 + q.z_val ** 2)))
         return {"pos": (p.x_val, p.y_val, p.z_val),
                 "vel": (v.x_val, v.y_val, v.z_val),
-                "rpy": (roll, pitch, yaw)}
+                "rpy": (roll, pitch, yaw),
+                "omega": (k.angular_velocity.x_val, k.angular_velocity.y_val, k.angular_velocity.z_val)}
 
     def calibrate_visual_target(self, duration=2.0):
         """Measure the VISUAL balloon position (what the camera/tracker actually aims at) vs the
@@ -784,7 +785,9 @@ class InterceptMission:
                 time.sleep(0.02)
                 continue
             seen = key
-            az_cam, el_cam = los.twist.linear.y, los.twist.linear.z
+            # /fpv/target_los: linear.y is the pitch (down positive), linear.z the yaw (left
+            # positive) in the camera - the order los_angles() returns and the tracker publishes.
+            el_cam, az_cam = los.twist.linear.y, los.twist.linear.z
             ray_flu = (math.cos(el_cam) * math.cos(az_cam),
                        math.cos(el_cam) * math.sin(az_cam),
                        -math.sin(el_cam))
@@ -907,6 +910,7 @@ class InterceptMission:
         state["target_pos"] = target["pos"]
         state["target_vel"] = target["vel"]
         state["camera_error_deg"] = camera_error
+        self.last_state = state      # what launch_conditions() reads: no sampling on the launch path
         return state
 
     def wait(self, description, predicate, timeout=30, dwell=0.0, period=0.1):
@@ -1025,9 +1029,12 @@ class InterceptMission:
             if pitch_aim is None:
                 raise RuntimeError(f"cannot read the bridge's gimbal.pitch_aim from "
                                    f"{bridge_parameters_path(self.args.ros_ws)}: the launcher needs it")
+            hand = HandHeldLaunch(self.args.handheld_target_up, self.args.handheld_target_left,
+                                  self.args.handheld_roll, self.args.handheld_tremor,
+                                  self.args.handheld_seed) if self.args.handheld_launcher else None
             self.launcher = AirsimLauncher(self.client, self.args.host, self.args.rpc_port,
                                            self.args.reference_camera, self.args.launcher_forward,
-                                           aim_pitch_deg=pitch_aim)
+                                           aim_pitch_deg=pitch_aim, handheld=hand)
             if self.args.launcher_overview:
                 # Debug-only overhead view of the launcher; off by default for
                 # performance (settings check + two pose RPCs + a capture).
@@ -1351,17 +1358,20 @@ class InterceptMission:
                     return False
                 imu = control.euler_degrees(airsim.Quaternionr(*quat))
                 r, p, y = state["rpy"]
+                # What the craft was last given, sway included: a hand-held launcher is not
+                # held still, and the craft is where the hand put it, not where the launcher is.
+                _, held_pitch, _ = self.launcher.attitude_deg()
                 self.report["phases"]["mounted_alignment"] = {
                     "truth_rpy_deg": state["rpy"], "imu_rpy_enu_deg": imu,
                     "specific_force_m_s2": math.hypot(*acceleration),
                     "render_position_error_m": math.dist(state["pos"], self.launcher.position),
-                    "launcher_pitch_deg": math.degrees(self.launcher.pitch)}
+                    "launcher_pitch_deg": held_pitch}
                 return (abs(imu[0]-r) < 3 and abs(imu[1]+p) < 3
                         and abs(control.angle_error(imu[2], 90-y)) < 3
                         and 8 < math.hypot(*acceleration) < 12
                         and math.dist(state["pos"], self.launcher.position) < .05
-                        and abs(math.degrees(self.launcher.pitch)-p) < 2
-                        and abs(self.launcher.pitch) > math.radians(30))
+                        and abs(held_pitch-p) < 2
+                        and abs(held_pitch) > 30)
             self.wait("mounted body pose, FC IMU and gravity agree", aligned,
                       timeout=20, dwell=1)
             self.origin = self.gt()["pos"]
@@ -1394,29 +1404,64 @@ class InterceptMission:
             return
         raise RuntimeError("camera and FC heading disagree after ground alignment")
 
+    def handheld(self):
+        """The hand holding the launcher, or None when the launcher aims itself (or there is none)."""
+        hand = getattr(self.launcher, "handheld", None) if self.launcher is not None else None
+        return hand if isinstance(hand, HandHeldLaunch) else None
+
+    @staticmethod
+    def mean_angle_deg(values):
+        """Circular mean of angles in degrees."""
+        s = sum(math.sin(math.radians(v)) for v in values)
+        c = sum(math.cos(math.radians(v)) for v in values)
+        return math.degrees(math.atan2(s, c))
+
+    def mean_imu_yaw(self, samples=5, period=0.07):
+        """The FC's heading averaged over `samples` (a hand-held craft sways, and one sample of
+        it is not its heading). None when the IMU stream is not up."""
+        found = []
+        while len(found) < samples:
+            yaw = self.imu_yaw_math()
+            if yaw is None:
+                return None
+            found.append(yaw)
+            if len(found) < samples:
+                time.sleep(period)
+        return self.mean_angle_deg(found)
+
     def post_arm_yaw_check(self):
         """After arming, gently nudge the estimator onto the balloon bearing
-        if the teleport alignment did not take (needs spinning motors)."""
-        imu_yaw = self.imu_yaw_math()
+        if the teleport alignment did not take (needs spinning motors).
+
+        A hand-held launcher is not pointed at the balloon: it is rolled and keeps the
+        balloon off the image centre, so the craft's own heading is what the estimator
+        has to agree with - averaged over a moment, because the hand sways the craft."""
+        hand = self.handheld()
+        imu_yaw = self.mean_imu_yaw()
         if imu_yaw is None:
             return
         target = self.gt(TARGET)["pos"]
         drone = self.gt()["pos"]
         bearing = (math.degrees(math.atan2(target[1] - drone[1], target[0] - drone[0]))
                    + 180) % 360 - 180
-        error = (bearing - imu_yaw + 180) % 360 - 180
+        if hand is None:
+            wanted, which = bearing, "bearing"
+        else:
+            wanted, which = math.degrees(self.launcher.yaw), "held heading"   # no sway
+        tolerance = 3.0 if hand is None else max(3.0, hand.tremor_dps)
+        error = (wanted - imu_yaw + 180) % 360 - 180
         if abs(error) < 6.0:
-            log(f"post-arm yaw ok (imu {imu_yaw:.1f} vs bearing {bearing:.1f})")
+            log(f"post-arm yaw ok (imu {imu_yaw:.1f} vs {which} {wanted:.1f})")
             return
-        log(f"post-arm yaw correction: imu {imu_yaw:.1f} -> {bearing:.1f}")
+        log(f"post-arm yaw correction: imu {imu_yaw:.1f} -> {wanted:.1f}")
         deadline = time.monotonic() + 45
         while time.monotonic() < deadline:
-            imu_yaw = self.imu_yaw_math()
+            imu_yaw = self.mean_imu_yaw()
             if imu_yaw is None:
                 time.sleep(0.1)
                 continue
-            error = (bearing - imu_yaw + 180) % 360 - 180
-            if abs(error) < 3.0:
+            error = (wanted - imu_yaw + 180) % 360 - 180
+            if abs(error) < tolerance:
                 self.rc.set(yaw=1500, throttle=1000)
                 time.sleep(0.5)
                 log(f"post-arm yaw corrected to {imu_yaw:.1f}")
@@ -1426,7 +1471,7 @@ class InterceptMission:
             time.sleep(0.05)
         self.rc.set(yaw=1500, throttle=1000)
         raise RuntimeError(f"post-arm yaw correction failed at imu {imu_yaw:.1f} "
-                           f"(wanted {bearing:.1f})")
+                           f"(wanted {wanted:.1f})")
 
     def gimbal_boresight_elevation(self):
         """World elevation (deg) of the camera boresight, from /fpv/gimbal."""
@@ -1609,6 +1654,11 @@ class InterceptMission:
         evidence = {"target_displacement_m": 0.0, "target_peak_speed_m_s": 0.0,
                     "launcher_yaw_change_deg": 0.0, "launcher_pitch_change_deg": 0.0,
                     "max_locked_camera_error_deg": 0.0}
+        # The balloon within 5 deg of the camera axis - plus, for a hand-held launcher, as far
+        # off it as the hand holds it and sways it (the balloon is then not held on the axis).
+        hand = self.handheld()
+        camera_limit = 5 + (hand.target_offset_deg() + hand.tremor_dps if hand is not None else 0)
+        camera_limit = min(camera_limit, 20)      # still well inside the image's half width
         deadline, since = time.monotonic() + TRACK_LOCK_WAIT, None
         while time.monotonic() < deadline:
             state = self.sample()
@@ -1622,7 +1672,7 @@ class InterceptMission:
                 evidence["launcher_pitch_change_deg"] = max(evidence["launcher_pitch_change_deg"],
                     abs(math.degrees(self.launcher.pitch-pitch_start)))
             camera_ok = self.launcher is None or (
-                state["camera_error_deg"] is not None and state["camera_error_deg"] < 5)
+                state["camera_error_deg"] is not None and state["camera_error_deg"] < camera_limit)
             moving = not dynamic or speed > .5 * self.args.balloon_orbit_speed
             if self.ros_iface.tracker_state == 2 and camera_ok and moving:
                 if state["camera_error_deg"] is not None:
@@ -1826,11 +1876,53 @@ class InterceptMission:
         else:
             log(f"handover: balloon {error:+.1f} deg off the camera axis, after {info['hover_s']:.1f} s of hover")
 
+    def launch_conditions(self):
+        """What the craft is launched from, as last sampled while it was still held: the
+        balloon's angle off the camera axis and, from the tracker, where it is in the image
+        (deg up / left of the centre); the true attitude and angular velocity; the rms body
+        rate of the last five seconds of aiming (a hand's sway). Reads what is already in
+        memory: it runs on the launch path, between the first command and the release."""
+        def finite(values, size):
+            """The tuple, or None when it is not that many finite numbers (a Mock, a gap).
+            Accepts an rclpy geometry_msgs Vector3 (x/y/z), which is not a tuple."""
+            if hasattr(values, "x") and hasattr(values, "y") and hasattr(values, "z"):
+                values = (values.x, values.y, values.z)
+            if not (isinstance(values, (tuple, list)) and len(values) == size
+                    and all(isinstance(v, (int, float)) and math.isfinite(v) for v in values)):
+                return None
+            return tuple(values)
+        state = getattr(self, "last_state", None)
+        state = state if isinstance(state, dict) else {}
+        omega = state.get("omega")
+        conditions = {"camera_error_deg": state.get("camera_error_deg"),
+                      "truth_rpy_deg": finite(state.get("rpy"), 3),
+                      "truth_angular_velocity_dps": (tuple(math.degrees(v) for v in finite(omega, 3))
+                                                     if finite(omega, 3) else None),
+                      "held_rate_rms_dps": finite(
+                          getattr(self.launcher, "held_rate_rms_dps", lambda: None)(), 3),
+                      "sway_rate_rms_dps": finite(
+                          getattr(self.launcher, "sway_rate_rms_dps", lambda: None)(), 3)}
+        los = getattr(self.ros_iface, "target_los", None) if self.ros_iface is not None else None
+        frame = getattr(getattr(los, "header", None), "frame_id", None)
+        if isinstance(frame, str) and frame:               # "" once the tracker has lost the balloon
+            angles = (finite(getattr(getattr(los, "twist", None), "linear", None), 3))
+            if angles is not None:
+                conditions.update(tracker_up_deg=-math.degrees(angles[1]),
+                                  tracker_left_deg=math.degrees(angles[2]))
+        return conditions
+
     def release_launcher_on_command(self, control_before_launch, start, result):
         hold = getattr(self.args, "launcher_release_delay", 0.0)
         if self.launcher is not None and not self.launcher.released \
                 and self.ros_iface.control_sequence > control_before_launch \
                 and self.ros_iface.launch_hold_expired(control_before_launch, hold):
+            try:
+                # as held, captured before the MISSION trigger (the gimbal starts recentring
+                # then); a live read only if that is missing
+                held = getattr(self, "held_conditions", None)
+                result["launch_conditions"] = held if held is not None else self.launch_conditions()
+            except Exception as exc:  # noqa: BLE001 - a record must not hold up the launch
+                log(f"WARNING: launch conditions not recorded: {type(exc).__name__}: {exc}")
             self.launcher.release()
             result["launcher_release_s"] = time.monotonic() - start
             log(f"launcher released on the first interceptor control command"
@@ -1894,6 +1986,16 @@ class InterceptMission:
         target_start, target_previous = None, None
         target_path = 0.0
         launch_timestamp = self.client.getMultirotorState(vehicle_name=VEHICLE).timestamp
+        # What the launch is, recorded while the craft is still held and the camera still on its
+        # AIM line (from the last sample, taken by the lock wait just before): the trigger hands
+        # the gimbal to MISSION, which starts driving the boresight onto the balloon, so the held
+        # offset is gone by the release ~0.5 s later. Under a pilot's own MISSION (interactive)
+        # this is the best moment left: the snapshot is taken as the supervision starts.
+        try:
+            self.held_conditions = self.launch_conditions()
+        except Exception as exc:  # noqa: BLE001 - a record must not stop the launch
+            self.held_conditions = None
+            log(f"WARNING: held launch conditions not captured: {type(exc).__name__}: {exc}")
         if trigger_mission:
             self.pulse_rc_trigger(
                 "MISSION", on_poll=lambda: self.release_launcher_on_command(
@@ -2800,6 +2902,29 @@ def parse_arguments(argv=None):
                              "see --launch-x")
     parser.add_argument("--launcher", action=argparse.BooleanOptionalAction, default=False,
                         help="use a Camera8-referenced auto-aiming virtual platform")
+    parser.add_argument("--handheld-launcher", action=argparse.BooleanOptionalAction, default=False,
+                        help="launcher: a person holds it instead of its auto-aim. The balloon is kept "
+                             "off the image centre, the craft is rolled and the hand sways "
+                             "(--handheld-target-up, --handheld-target-left, --handheld-roll, "
+                             "--handheld-tremor), as in the real launches from a hand-held launcher")
+    parser.add_argument("--handheld-target-up", type=float, default=None, metavar="DEG",
+                        help="hand-held launcher: how far above the image centre the balloon is held "
+                             "(deg; negative: below). Default 9, that of the first 2026-12-11 launch. "
+                             "Capped at 10 here: the launcher's tilt limit (small_angle) refuses a "
+                             "hold that would take the craft past it during the orbit, and the two "
+                             "real launches held 7.3-9")
+    parser.add_argument("--handheld-target-left", type=float, default=None, metavar="DEG",
+                        help="hand-held launcher: how far left of the image centre the balloon is held "
+                             "(deg; negative: right). Default 3.5")
+    parser.add_argument("--handheld-roll", type=float, default=None, metavar="DEG",
+                        help="hand-held launcher: the craft's roll while held (deg; positive: right "
+                             "side down). Default 19")
+    parser.add_argument("--handheld-tremor", type=float, default=None, metavar="DEG_S",
+                        help="hand-held launcher: rms angular rate of the hand's sway per axis (deg/s); "
+                             "0 = a steady hand. Default 3 (the real launches: 1.2-4.2)")
+    parser.add_argument("--handheld-seed", type=int, default=None,
+                        help="hand-held launcher: seed of the hand's sway, to fly the same sway again "
+                             "(the seed flown is in report.json). Default: a new one per flight")
     parser.add_argument("--launcher-release-delay", type=float, default=0.0,
                         help="launch hold: keep the launcher constraint this many seconds after the "
                              "first interceptor control command before releasing (default 0 = release at "
@@ -2879,6 +3004,25 @@ def parse_arguments(argv=None):
                          f"({yaml_pitch_aim if yaml_pitch_aim is not None else 'unreadable'}): "
                          "--pitch-aim is for the airborne handover")
         args.pitch_aim = None   # the bridge yaml's value: not passed, not calibrated
+    handheld = ("handheld_target_up", "handheld_target_left", "handheld_roll", "handheld_tremor",
+                "handheld_seed")
+    if not args.handheld_launcher:
+        if any(getattr(args, name) is not None for name in handheld):
+            parser.error("--handheld-target-up/-target-left/-roll/-tremor/-seed describe a hand-held "
+                         "launcher: they need --handheld-launcher")
+    elif not args.launcher:
+        parser.error("--handheld-launcher holds the virtual launcher: it needs --launcher")
+    else:
+        # The image is 72 x 49 deg: a balloon held within these bounds is well inside it, and
+        # the roll leaves the single-axis gimbal a balloon it can still keep in view.
+        for name, low, high, unit in (("handheld_target_up", -15, 10, "deg"),
+                                      ("handheld_target_left", -10, 10, "deg"),
+                                      ("handheld_roll", -30, 30, "deg"), ("handheld_tremor", 0, 15, "deg/s")):
+            value = getattr(args, name)
+            if value is not None and not low <= value <= high:
+                parser.error(f"--{name.replace('_', '-')} must be in [{low:g}, {high:g}] {unit}")
+        if args.handheld_seed is not None and args.handheld_seed < 0:
+            parser.error("--handheld-seed must not be negative")
     if args.interactive and args.aim_only:
         parser.error("--interactive and --aim-only are mutually exclusive")
     if args.handover_phase is not None:

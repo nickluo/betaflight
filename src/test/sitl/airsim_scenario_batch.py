@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Fly the five intercept scenarios on an already running simulator and write a summary.
+"""Fly the six intercept scenarios on an already running simulator and write a summary.
 
-Scenarios (SCENARIOS below): the acceptance, latch, fast-unlatched, user and airborne-handover
-geometries of airsim_intercept_mission.py. Each repetition flies every selected scenario once, so
-no scenario owns a time window of the simulator.
+Scenarios (SCENARIOS below): the acceptance, hand-held-launcher, latch, fast-unlatched, user and
+airborne-handover geometries of airsim_intercept_mission.py. Each repetition flies every selected
+scenario once, so no scenario owns a time window of the simulator.
 
 Per flight, under <out>/<scenario>_r<i>/:
   mission/       the mission script's own artifacts (report.json, interceptor.log, balloon.log, ...)
@@ -86,12 +86,25 @@ class Scenario:
     geometry: str
     airborne: bool                      # True: no launcher; RC takeoff, hover, then the handover
     args: tuple                         # mission-script arguments after the common ones
+    variants: tuple = ()                # further argument tuples, one per flight, round robin
 
+
+# The hand-held launcher's conditions, alternated flight by flight: the two real hand-held
+# launches of 2026-12-11 - where the balloon was in the image at the launch (degrees above / left
+# of its centre) and the craft's roll.
+HANDHELD_CONDITIONS = (
+    ("--handheld-target-up", "9.0", "--handheld-target-left", "3.5", "--handheld-roll", "19.0"),
+    ("--handheld-target-up", "7.3", "--handheld-target-left", "0.6", "--handheld-roll", "0.0"),
+)
 
 SCENARIOS = {
     "acceptance": Scenario(
         "acceptance", "验收", "轨道 8 m @ 2.5 m/s,期望闭合 20 m/s,无锁托盘", False,
         ("--balloon-orbit-radius", "8.0", "--balloon-orbit-speed", "2.5", "--guidance-speed", "20.0")),
+    "handheld": Scenario(
+        "handheld", "手持发射器", "验收几何,手持发射器(气球偏出画面中心、带滚转、手抖 3°/s)", False,
+        ("--balloon-orbit-radius", "8.0", "--balloon-orbit-speed", "2.5", "--guidance-speed", "20.0",
+         "--handheld-launcher", "--handheld-tremor", "3.0"), HANDHELD_CONDITIONS),
     "latch": Scenario(
         "latch", "卡扣", "轨道 10 m @ 3 m/s,期望闭合 60 m/s,托盘保持 0.5 s 后释放", False,
         ("--balloon-orbit-radius", "10.0", "--balloon-orbit-speed", "3.0", "--guidance-speed", "60.0",
@@ -305,6 +318,68 @@ def number(value):
     return float(value) if isinstance(value, (int, float)) and math.isfinite(value) else None
 
 
+def finite_tuple(values, size):
+    """A JSON list of `size` finite numbers as a tuple, else None."""
+    if not isinstance(values, list) or len(values) != size:
+        return None
+    numbers = [number(v) for v in values]
+    return None if any(v is None for v in numbers) else tuple(numbers)
+
+
+HELD_WINDOW_S = 5.0                       # before MISSION comes on: the craft is still held then
+
+
+def held_sway_dps(path, until, seconds=HELD_WINDOW_S):
+    """rms body angular velocity per axis (deg/s) of the interceptor over the `seconds` up to
+    0.1 s before the wall time `until` (MISSION coming on: the craft is still held), from the
+    quaternions of truth.csv - the sway of whatever held it, measured by the batch's own
+    recorder and not by the mission. None without at least half a second of samples."""
+    samples = []
+    try:
+        with open(path) as f:
+            reader = csv.reader(f)
+            next(reader)
+            for line in reader:
+                try:
+                    if len(line) >= 12:
+                        t, q = float(line[0]), [float(v) for v in line[8:12]]       # w, x, y, z
+                        if until - seconds <= t <= until - 0.1:
+                            norm = math.sqrt(sum(v * v for v in q))
+                            samples.append((t, *(v / norm for v in q)) if norm > 1e-9 else None)
+                except ValueError:
+                    continue                        # a truncated last line while a flight still runs
+        samples = [s for s in samples if s is not None]
+        if len(samples) < 2 or samples[-1][0] - samples[0][0] < 0.5:
+            return None
+        # Samples further apart than this are a gap in the record, not a slower recorder: the
+        # recording's own period is the median interval (--truth-hz 10 is a usable rate).
+        gaps = sorted(b[0] - a[0] for a, b in zip(samples, samples[1:]) if b[0] > a[0])
+        max_dt = max(0.1, 3.0 * gaps[len(gaps) // 2]) if gaps else 0.1
+        squares = [0.0, 0.0, 0.0]
+        count = 0
+        for (t0, w0, x0, y0, z0), (t1, w1, x1, y1, z1) in zip(samples, samples[1:]):
+            dt = t1 - t0
+            if not 1e-3 < dt <= max_dt:
+                continue
+            # q0^-1 * q1: the turn from one sample to the next, in the body's own axes
+            v = [w0 * x1 - w1 * x0 - y0 * z1 + z0 * y1,
+                 w0 * y1 - w1 * y0 - z0 * x1 + x0 * z1,
+                 w0 * z1 - w1 * z0 - x0 * y1 + y0 * x1]
+            w = w0 * w1 + x0 * x1 + y0 * y1 + z0 * z1
+            size = math.sqrt(sum(c * c for c in v))
+            if w < 0:
+                v, w = [-c for c in v], -w
+            if size > 1e-12:
+                angle = 2 * math.atan2(size, w) / dt
+                squares = [s + (c / size * angle) ** 2 for s, c in zip(squares, v)]
+            count += 1                    # a still craft counts too: its sway is zero
+    except (OSError, StopIteration):
+        return None
+    if count < 20:
+        return None
+    return tuple(math.degrees(math.sqrt(s / count)) for s in squares)
+
+
 def launch_verdict(scenario, ground_launch, boost_reason, standing_start=None):
     """'ground' (launched from the ground as intended), 'airborne' (handover: no boost, the
     node's from-rest laws), or the reason the launch phase is not valid for the scenario."""
@@ -398,6 +473,22 @@ def analyze_flight(flight_dir, scenario, config=None):
         balloon_exited=("balloon script has exited" in console
                         or "balloon exited early" in (error or "")),
         leftovers=batch.get("leftovers") or [])
+    # What the craft was launched from - the mission's record, taken between the first command and
+    # the release. For a hand-held launcher the balloon is off the camera axis and the craft
+    # rolled, by design; the conditions asked for are the launcher's own record.
+    conditions = (intercept.get("launch_conditions") or {}) if intercept else {}
+    if not isinstance(conditions, dict):
+        conditions = {}
+    rpy = finite_tuple(conditions.get("truth_rpy_deg"), 3)
+    flight.update(
+        handheld_requested="--handheld-launcher" in scenario.args,
+        handheld=(phases.get("launcher") or {}).get("handheld") or None,
+        launch_camera_error_deg=number(conditions.get("camera_error_deg")),
+        launch_roll_deg=rpy[0] if rpy else None,
+        launch_held_rate_dps=finite_tuple(conditions.get("held_rate_rms_dps"), 3),
+        launch_sway_commanded_dps=finite_tuple(conditions.get("sway_rate_rms_dps"), 3),
+        launch_tracker_up_deg=number(conditions.get("tracker_up_deg")),
+        launch_tracker_left_deg=number(conditions.get("tracker_left_deg")))
     # The launch phase is only judged on flights that engaged: a flight that stopped before
     # MISSION says nothing about the boost (for the airborne handover the absence of a ground
     # launch must not pass a craft that never took off).
@@ -413,6 +504,9 @@ def analyze_flight(flight_dir, scenario, config=None):
     flight["truth_samples"] = len(truth)
     window = mission_window(flight_dir / "events.csv", console, truth, batch.get("started"))
     flight["pass"] = pre_strike_pass(truth, *window) if window else None
+    flight["launch_sway_dps"] = (held_sway_dps(flight_dir / "truth.csv", window[0])
+                                 if window and (flight["handheld_requested"] or flight["handheld"])
+                                 else None)
     flight["physics_diverged"] = (physics_diverged(truth, flight_start(truth, flight["origin"], batch.get("started")))
                                   if truth else None)
     return flight
@@ -421,7 +515,7 @@ def analyze_flight(flight_dir, scenario, config=None):
 PROBLEM_LABELS = (("mission could not be started", "任务脚本没能启动"), ("mission script timed out", "任务脚本超时"),
                   ("no intercept phase", "没有进入拦截"), ("simulator physics diverged", "仿真物理发散"),
                   ("balloon script exited", "气球脚本退出"), ("return not flown", "没有执行返航"),
-                  ("took off ", "起飞点偏离配置"))
+                  ("took off ", "起飞点偏离配置"), ("hand-held launch", "手持发射条件不符"))
 
 
 def problem_label(problem):
@@ -429,8 +523,12 @@ def problem_label(problem):
     more to it, the rest in the mission's words."""
     for prefix, label in PROBLEM_LABELS:
         if problem.startswith(prefix):
-            rest = problem[len(prefix):].strip().strip("()")[:80]
-            return f"{label}({rest})" if rest else label
+            rest = problem[len(prefix):].strip().strip(":()").strip()
+            if len(rest) > 80:
+                rest = rest[:78].rstrip() + "…"
+            text = f"{label}({rest})" if rest else label
+            # the message's own brackets may have been cut: close them
+            return text + ")" * (text.count("(") - text.count(")"))
     return f"任务报错({problem[:80]})"
 
 
@@ -492,7 +590,92 @@ def flight_problem(flight):
     offset = flight.get("takeoff_offset_m")
     if offset is not None and offset > TAKEOFF_TOLERANCE_M:
         return f"took off {offset:.1f} m from the configured point ({flight['origin'][0]:.1f}, {flight['origin'][1]:.1f})"
+    if flight.get("handheld_requested") or flight.get("handheld"):
+        return handheld_problem(flight)
     return None
+
+
+HANDHELD_ROLL_SLACK_DEG = 2.0          # plus 2.5 sigma of the sway's own roll
+HANDHELD_SWAY_SIGMA_PER_DPS = 0.7      # the sway's roll rms (deg) per deg/s of tremor
+# The image position moves about 1.8 deg per deg/s of tremor at the held attitude (the roll
+# sway swings the camera axis sideways), so the same 2.5 sigma rule applies, capped: beyond this
+# the tracker's angles cannot tell a different hold from the hand's own wander.
+HANDHELD_IMAGE_SIGMA_PER_DPS = 1.8
+HANDHELD_IMAGE_TOLERANCE_DEG = 2.0
+# Beyond this the sway itself wanders the image more than any hold could be told apart from it
+# (the image is 72 deg wide): the angles are then not a witness and the check abstains.
+HANDHELD_IMAGE_CHECK_MAX_DEG = 30.0
+# The craft's own motion carries the platform following the orbiting balloon (about 1.5 deg/s
+# here), so it can only witness the hand's sway when that clearly exceeds it.
+HANDHELD_TRACKING_FLOOR_DPS = 4.0
+
+
+def handheld_problem(flight):
+    """Why a flight of the hand-held-launcher scenario was not launched from the hand it was
+    asked to be, or None. The balloon's angle off the camera axis, the roll and where the
+    tracker saw the balloon are the mission's record of the launch; the craft's own motion is
+    the batch's truth record, and the hand's (without the platform following the balloon) the
+    launcher's - both must show the sway."""
+    asked = flight.get("handheld")
+    if not asked:
+        return "hand-held launch not recorded (the mission did not run with a hand-held launcher)"
+    shown, rolled = flight.get("launch_camera_error_deg"), flight.get("launch_roll_deg")
+    truth_sway = flight.get("launch_sway_dps")
+    commanded = flight.get("launch_sway_commanded_dps") or flight.get("launch_held_rate_dps")
+    offset = math.hypot(number(asked.get("target_up_deg")) or 0.0,
+                        number(asked.get("target_left_deg")) or 0.0)
+    wanted_roll, wanted_sway = number(asked.get("roll_deg")), number(asked.get("tremor_dps"))
+    faults = []
+    # The recorded angle is one sample of a swaying hold (about 0.9 deg per deg/s of tremor), so
+    # the floor on it moves with the hand; it only has to tell "held off the axis" from
+    # "auto-aimed onto it" (the image angles below do the finer work).
+    floor = max(1.0, .5 * offset - 2.25 * (wanted_sway or 0.0))
+    if shown is None or shown < floor:
+        faults.append(f"balloon {fmt(shown, '.1f')} deg off the camera axis, "
+                      f"{offset:.1f} deg asked (at least {floor:.1f} expected)")
+    roll_tolerance = HANDHELD_ROLL_SLACK_DEG + 2.5 * HANDHELD_SWAY_SIGMA_PER_DPS * (wanted_sway or 0.0)
+    if rolled is None or wanted_roll is None or abs(rolled - wanted_roll) > roll_tolerance:
+        faults.append(f"roll {fmt(rolled, '.1f')} deg, {fmt(wanted_roll, '.1f')} deg asked")
+    up, left = flight.get("launch_tracker_up_deg"), flight.get("launch_tracker_left_deg")
+    image_tolerance = (HANDHELD_IMAGE_TOLERANCE_DEG
+                       + 2.5 * HANDHELD_IMAGE_SIGMA_PER_DPS * (wanted_sway or 0.0))
+    if (up is not None and left is not None
+            and image_tolerance <= HANDHELD_IMAGE_CHECK_MAX_DEG):
+        if (abs(up - (number(asked.get("target_up_deg")) or 0.0)) > image_tolerance
+                or abs(left - (number(asked.get("target_left_deg")) or 0.0)) > image_tolerance):
+            faults.append(f"tracker saw the balloon {up:+.1f} up / {left:+.1f} left, "
+                          f"{asked.get('target_up_deg', 0):g} / {asked.get('target_left_deg', 0):g} asked")
+    if wanted_sway:
+        if truth_sway is None and commanded is None:
+            faults.append("sway not measured")
+        else:
+            # The truth can only witness the hand when its sway stands clear of the platform's
+            # own aim at the orbiting balloon.
+            if truth_sway is not None and wanted_sway >= HANDHELD_TRACKING_FLOOR_DPS \
+                    and max(truth_sway) < .5 * wanted_sway:
+                faults.append(f"the craft moved {max(truth_sway):.1f} deg/s rms, "
+                              f"{wanted_sway:g} deg/s of sway asked")
+            if commanded is not None and max(commanded) < .5 * wanted_sway:
+                faults.append(f"the hand swayed {max(commanded):.1f} deg/s rms, "
+                              f"{wanted_sway:g} asked")
+    return "hand-held launch: " + "; ".join(faults) if faults else None
+
+
+def handheld_note(flight):
+    """The hand a flight was launched from, in the summary's words."""
+    up, left = flight.get("launch_tracker_up_deg"), flight.get("launch_tracker_left_deg")
+    roll, truth = flight.get("launch_roll_deg"), flight.get("launch_sway_dps")
+    hand = flight.get("launch_sway_commanded_dps")
+    text = f"手持发射:发射时气球偏离光轴 {fmt(flight.get('launch_camera_error_deg'), '.1f', '°')}"
+    if up is not None and left is not None:
+        text += f"(跟踪器画面:中心上方 {up:+.1f}°、{'左' if left >= 0 else '右'} {abs(left):.1f}°)"
+    if roll is not None:
+        text += f",滚转 {roll:+.1f}°"
+    if hand:
+        text += f",手抖 {max(hand):.1f}°/s rms"
+    if truth:
+        text += f"(机体三轴 {min(truth):.1f}–{max(truth):.1f}°/s)"
+    return text
 
 
 TAKEOFF_TOLERANCE_M = 0.5                # airborne handover: the mission may place the craft here
@@ -608,7 +791,10 @@ def render_summary(meta, flights, stats, verdicts, criteria):
               "且每架都按静止起步导引(节点日志 `Standing start`)。",
               "- 悬停交接固定在气球轨道相位 0° 交接(离起飞点最远的轨道点,气球以全速横穿视线);"
               "备注里的相位取自 MISSION 确认时刻,触发本身约 0.65 s,所以比要求的相位晚几度。",
-              "- 返航全部返回;没有不能算作正常完成的架次(超时、气球脚本退出、仿真物理发散等)。", "",
+              "- 返航全部返回;没有不能算作正常完成的架次(超时、气球脚本退出、仿真物理发散等)。",
+              "- 手持发射器场景每架都按要求的条件发射:发射时气球偏离光轴不小于要求值的一半(记下的是一次手抖中的样本,"
+              "下限按手抖放宽)、跟踪器看到的画面位置与要求一致、滚转与要求值相差不超过 2° 加手抖的 2.5 个标准差、"
+              "发射前机体和手都确有要求的抖动(取自任务脚本的发射记录和本批次的真值记录),否则该架不算正常完成。", "",
               "## 逐架次", "",
               "| 架次 | 结果 | 最近距离 | 撞前脱靶 | 上/下 | 横向 | 到靶 | 发射段 | 返航 | 备注 |",
               "|---|---|---|---|---|---|---|---|---|---|"]
@@ -621,6 +807,8 @@ def render_summary(meta, flights, stats, verdicts, criteria):
                          + (f"(要求 {asked:.0f}°)" if asked is not None else ""))
         if f.get("handover_bearing_deg") is not None:
             notes.append(f"气球偏离机头 {f['handover_bearing_deg']:+.1f}°")
+        if f.get("handheld_requested") and f.get("launch_camera_error_deg") is not None:
+            notes.append(handheld_note(f))
         if f.get("takeoff_offset_m") is not None and f["takeoff_offset_m"] > TAKEOFF_TOLERANCE_M:
             notes.append(f"起飞点偏离配置 {f['takeoff_offset_m']:.1f} m")
         if f.get("balloon_burst"):
@@ -980,10 +1168,11 @@ def fly(scenario, index, out_root, opts, watcher):
 
 def mission_command(scenario, index, out_root, opts):
     flight_dir = Path(out_root) / f"{scenario.key}_r{index}"
+    variant = scenario.variants[(index - 1) % len(scenario.variants)] if scenario.variants else ()
     return [sys.executable, str(MISSION), "--config", str(Path(opts.config).resolve()),
             "--host", str(opts.host), "--rpc-port", str(opts.rpc_port),
             "--no-interactive", "--balloon-motion", "orbit",
-            *scenario.args, "--workdir", str(flight_dir / "mission"), *opts.extra]
+            *scenario.args, *variant, "--workdir", str(flight_dir / "mission"), *opts.extra]
 
 # --------------------------------------------------------------------------- batch
 
@@ -1022,7 +1211,7 @@ def parse_scenarios(text):
 def make_parser():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--scenarios", type=parse_scenarios, default=list(SCENARIOS),
-                        help="comma-separated subset of %s (default: all five)" % list(SCENARIOS))
+                        help="comma-separated subset of %s (default: all six)" % list(SCENARIOS))
     parser.add_argument("--repeats", type=int, default=3, help="flights per scenario (default 3)")
     parser.add_argument("--out", type=Path, default=None,
                         help="batch directory, must be new or empty (default %s/<date-time>)" % OUT_ROOT)

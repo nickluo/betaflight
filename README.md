@@ -484,6 +484,34 @@ camera error below 5 degrees, and independently measured target motion. Static
 mode retains the 1 s lock requirement. The platform releases only on the first
 interceptor command; it never teleports or steers the airborne interceptor.
 
+#### Held in a hand
+
+The real launches of 2026-12-11 were not made from the launcher's auto-aim: a
+person held it, so the craft was not pointed at the balloon, sat rolled, and
+swayed while being aimed. `--handheld-launcher` (with `--launcher`) rehearses
+that. The balloon is kept off the image centre - `--handheld-target-up`
+(default 9 deg, negative below), `--handheld-target-left` (default 3.5, negative
+right) - the craft is rolled by `--handheld-roll` (default 19 deg) and the hand
+sways at `--handheld-tremor` deg/s rms per axis (default 3; `0` is a steady
+hand), reproducible with `--handheld-seed`. The defaults are the first of the
+two real launches; the second began 7.3 deg up, 0.6 deg left and unrolled. The
+sway is three sinusoids per axis between 0.15 and 5 Hz and is fed through the
+launcher's kinematic lock, so the flight controller's IMU sees it as it saw the
+real hand.
+
+The camera is one axis above the nose, so rolling the craft swings it sideways -
+19 deg of roll is 24 deg of azimuth at the launch geometry - and the craft is
+yawed and pitched to keep the balloon where the hand holds it (the real craft
+was yawed with it, and the bridge projects the measured camera pose onto its
+joint manifold, so the roll is in the gimbal's own state too). The launch-time
+checks are relaxed by exactly the hand's offset: the pre-MISSION camera lock
+accepts the balloon within 5 degrees plus where the hand holds it, and the
+post-arm yaw check compares the estimator with the craft's own heading rather
+than the balloon bearing. The release records what the launch looked like in
+`report.json` (`intercept.launch_conditions`: the balloon's angle off the camera
+axis, where the tracker saw it in the image, the true attitude and body rate,
+the sway's rms) and the launcher's hand in `phases.launcher.handheld`.
+
 Hover and orbit use the same packaged `relative_imm_ukf_params.yaml` controller
 profile, and its bridge parameters are `apm_bridge/parameters/sitl_parameters.yaml`'s.
 The runner does not tune the nodes (since 2026-12-14; see "The per-run parameter
@@ -750,14 +778,15 @@ point was rejected and an alternate column succeeded; a blocked endpoint failed
 before arming and cleanup still completed. An absent RPC endpoint produced the
 bounded endpoint-specific diagnostic rather than an immediate opaque retry error.
 
-#### Five-scenario automated batch
+#### Six-scenario automated batch
 
-`airsim_scenario_batch.py` flies the five standard geometries on an already
+`airsim_scenario_batch.py` flies the six standard geometries on an already
 running simulator and writes the results and a summary:
 
 | Scenario (`--scenarios` key) | Balloon orbit | Desired closing speed | Launch |
 | --- | --- | --- | --- |
 | `acceptance` | 8 m at 2.5 m/s | 20 m/s | unlatched tray |
+| `handheld` | 8 m at 2.5 m/s | 20 m/s | hand-held launcher: balloon 9 deg up, 3.5 deg left, rolled 19 deg (alternating flight by flight with 7.3 / 0.6 / 0), sway 3 deg/s |
 | `latch` | 10 m at 3 m/s | 60 m/s | tray held 0.5 s after the first command |
 | `fast` | 10 m at 3 m/s | 60 m/s | unlatched tray |
 | `user` | 20 m at 5 m/s | 40 m/s | unlatched tray |
@@ -765,8 +794,8 @@ running simulator and writes the results and a summary:
 
 ```bash
 source /opt/ros/jazzy/setup.bash && source ~/workspace/fpv_ws/install/setup.bash
-python3 src/test/sitl/airsim_scenario_batch.py --repeats 3            # all five, interleaved
-python3 src/test/sitl/airsim_scenario_batch.py --scenarios hover --repeats 4
+python3 src/test/sitl/airsim_scenario_batch.py --repeats 3            # all six, interleaved
+python3 src/test/sitl/airsim_scenario_batch.py --scenarios handheld --repeats 4
 python3 src/test/sitl/airsim_scenario_batch.py --analyze /tmp/bf_scenarios/<batch>   # summarise again
 ```
 
@@ -789,7 +818,9 @@ handover: no boost and the interceptor's `Standing start` line), the orbit phase
 and bearing at the `MISSION` acknowledgement of a handover,
 the return-to-home outcome and whether the flight counts as complete (timeout,
 balloon script exit, diverged simulator physics, an airborne handover that did
-not start at the configured point). Each scenario is then judged: hit rate at
+not start at the configured point, a hand-held launch that did not leave the
+balloon off the camera axis by the hand's offset, sat rolled or swayed as
+asked). Each scenario is then judged: hit rate at
 least `--min-hit-rate` (default 100%), pre-strike miss median at most
 `--max-median-miss` (0.5 m) and maximum at most `--max-miss` (1.0 m), every
 launcher flight launched from the ground and ended its boost at the latch

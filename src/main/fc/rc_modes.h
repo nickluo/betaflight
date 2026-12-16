@@ -150,6 +150,8 @@ bool IS_RC_MODE_ACTIVE(boxId_e boxId);
 void rcModeUpdate(const boxBitmask_t *newState);
 
 bool isAirmodeEnabled(void);
+// isAirmodeEnabled(), or the companion computer has control over the custom link (see rc_modes.c).
+bool isAirmodeEnabledForControl(void);
 
 bool isRangeActive(uint8_t auxChannelIndex, const channelRange_t *range);
 void updateActivatedModes(void);

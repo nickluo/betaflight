@@ -678,7 +678,10 @@ static void applyMixerAdjustment(float *motorMix, const float motorMixMin, const
 FAST_CODE_NOINLINE void mixTable(timeUs_t currentTimeUs)
 {
     const bool launchControlActive = isLaunchControlActive();
-    const bool airmodeEnabled = isAirmodeEnabled() || launchControlActive;
+    // isAirmodeEnabledForControl() is the air mode feature, or the companion computer flying over the custom
+    // link: with the sticks idle during OFFBOARD the throttle below would otherwise scale motor authority
+    // down to 0.5 + throttle (60% at 10% collective) for the whole mission.
+    const bool airmodeEnabled = isAirmodeEnabledForControl() || launchControlActive;
 
     // Find min and max throttle based on conditions. Throttle has to be known before mixing
     calculateThrottleAndCurrentMotorEndpoints(currentTimeUs);

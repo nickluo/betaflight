@@ -557,6 +557,27 @@ STATIC_UNIT_TESTED FAST_CODE_NOINLINE float calcHorizonLevelStrength(void)
 
 // Use the FAST_CODE_NOINLINE directive to avoid this code from being inlined into ITCM RAM to avoid overflow.
 // The impact is possibly slightly slower performance on F7/H7 but they have more than enough
+// Zero the self-level command state so that entering a level mode starts from a neutral command
+// instead of handing the previous mode's setpoint to pidLevel() as if it were a bank angle.
+// Only the history is cleared: pt3Filter_t.k is a coefficient, not state, and is set once by
+// pt3FilterInit() in pid_init.c. Zeroing the whole struct would leave the filter multiplying by a
+// zero coefficient for the rest of the flight, which silently turns the angle command into a
+// constant zero - the aircraft then flies level and ignores the autopilot or rescue attitude target.
+STATIC_UNIT_TESTED void resetLevelModeCommand(void)
+{
+    for (int axis = FD_ROLL; axis <= FD_PITCH; axis++) {
+        pidRuntime.angleTarget[axis] = 0.0f;
+        pidRuntime.attitudeFilter[axis].state = 0.0f;
+        pidRuntime.attitudeFilter[axis].state1 = 0.0f;
+        pidRuntime.attitudeFilter[axis].state2 = 0.0f;
+        pidRuntime.angleFeedforwardPt3[axis].state = 0.0f;
+        pidRuntime.angleFeedforwardPt3[axis].state1 = 0.0f;
+        pidRuntime.angleFeedforwardPt3[axis].state2 = 0.0f;
+        pidRuntime.previousPidSetpoint[axis] = 0.0f;
+    }
+    pidRuntime.angleYawSetpoint = 0.0f;
+}
+
 // processing power that it should be a non-issue.
 STATIC_UNIT_TESTED FAST_CODE_NOINLINE float pidLevel(int axis, const pidProfile_t *pidProfile, const rollAndPitchTrims_t *angleTrim,
                                                         float currentPidSetpoint, float horizonLevelStrength)
@@ -1096,6 +1117,10 @@ void FAST_CODE pidController(const pidProfile_t *pidProfile, timeUs_t currentTim
         // Also reset the guard time whenever GPS Rescue is activated.
         if ((levelModeStartTimeUs == 0) || (isExternalAngleModeRequest && !prevExternalAngleRequest)) {
             levelModeStartTimeUs = currentTimeUs;
+            // A mode change does not carry an angle command over: whatever was flying before (an acro
+            // setpoint, or a companion computer rate command) is not an angle, and the smoothed angle
+            // rate it produced must not leak into the first cycles of levelling.
+            resetLevelModeCommand();
         }
 
         // Calc horizonLevelStrength if needed

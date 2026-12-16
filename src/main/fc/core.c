@@ -852,9 +852,12 @@ bool processRx(timeUs_t currentTimeUs)
     const bool throttleActive = calculateThrottleStatus() != THROTTLE_LOW;
     uint8_t throttlePercent = calculateThrottlePercentAbs();
 #ifdef USE_CUSTOM_LINK
-    if (customLinkHasControl()) {
+    const bool hostControl = customLinkHasControl();
+    if (hostControl) {
         throttlePercent = MAX(throttlePercent, (uint8_t)lrintf(customLinkGetThrottle() * 100.0f));
     }
+#else
+    const bool hostControl = false;
 #endif
     const bool launchControlActive = isLaunchControlActive();
     static bool isAirmodeActive;
@@ -873,7 +876,12 @@ bool processRx(timeUs_t currentTimeUs)
 
     // Note: If Airmode is enabled, on arming, iTerm and PIDs will be off until throttle exceeds the threshold (OFF while disarmed)
     // If not, iTerm will be off at low throttle, with pidStabilisationState determining whether PIDs will be active
-    if (ARMING_FLAG(ARMED) && (isAirmodeActive || throttleActive || launchControlActive || isFixedWing())) {
+    //
+    // Host control (custom link OFFBOARD) counts as airmode: the pilot's stick throttle stays at minimum for
+    // the whole mission, so neither throttleActive nor the air mode activation latch can ever raise, and
+    // without this the I term would be reset on every PID loop - the aircraft would fly on P(+D) alone and
+    // hold whatever steady-state rate error the motor trim and the loading demand, instead of trimming it out.
+    if (ARMING_FLAG(ARMED) && (isAirmodeActive || throttleActive || launchControlActive || hostControl || isFixedWing())) {
         pidSetItermReset(false);
         pidStabilisationState(PID_STABILISATION_ON);
     } else {

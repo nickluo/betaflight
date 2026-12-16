@@ -44,6 +44,8 @@
 
 #include "rx/rx.h"
 
+#include "telemetry/custom_link.h"
+
 #include "rc_modes.h"
 
 boxBitmask_t rcModeActivationMask; // one bit per mode defined in boxId_e
@@ -74,6 +76,25 @@ void rcModeUpdate(const boxBitmask_t *newState)
 
 bool isAirmodeEnabled(void)
 {
+    return airmodeEnabled;
+}
+
+// Air mode behaviour for attitude control: the feature/box, or the companion computer flying the aircraft.
+//
+// The custom link's OFFBOARD control comes with no pilot stick input, so the throttle derived from the
+// sticks is idle for the whole mission. Everything that keys off that throttle therefore sees nothing:
+// the air mode activation latch (core.c), and the mixer's no-air mode authority scaling (mixer.c), which
+// would otherwise hold motor authority at 0.5 + throttle - 60% of normal at 10% collective. Treating host
+// control as air mode is what the vehicles flying the OFFBOARD path are designed around; it is not a
+// change to how a pilot's air mode behaves, since customLinkHasControl() is only ever true while the
+// host is actually commanding the aircraft.
+bool isAirmodeEnabledForControl(void)
+{
+#ifdef USE_CUSTOM_LINK
+    if (customLinkHasControl()) {
+        return true;
+    }
+#endif
     return airmodeEnabled;
 }
 

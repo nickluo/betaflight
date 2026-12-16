@@ -325,6 +325,17 @@ tracking loop or the MISSION window are changed in `sitl_parameters.yaml` itself
 inner rate loop. Keep `use_simulation=false` so normal collision detection
 remains active. These are simulation settings, not certified hardware tuning.
 
+The flight controller's own configuration can be extended for one run with
+`--fc-cli "feature -AIRMODE"` (repeatable): `feature`, `set`, `aux`, `map`,
+`mmix` and `mixer` lines only, provisioned after the simulator profile so the
+last line wins (`fc_cli:` in the YAML config takes a line or a list of them).
+The mission still reads the rate PID back over MSP and checks it against what
+those lines leave in force, and records them in `config.txt` and
+`report.json` (`inputs.fc_cli`). To read the PID terms themselves, add
+`--fc-cli "set blackbox_device = VIRTUAL" --fc-cli "set blackbox_sample_rate = 1/2"`:
+the SITL then writes `LOG*.BFL` (1 kHz loop, every second iteration) to the
+artifact directory.
+
 Success requires a **mission-phase common-world 3D distance <= 1 m**, followed
 by sixth-detent GPS Rescue, the craft at rest within 2 m of home when it
 disarms (and still there a moment later - a launcher-mounted home is about
@@ -492,12 +503,34 @@ swayed while being aimed. `--handheld-launcher` (with `--launcher`) rehearses
 that. The balloon is kept off the image centre - `--handheld-target-up`
 (default 9 deg, negative below), `--handheld-target-left` (default 3.5, negative
 right) - the craft is rolled by `--handheld-roll` (default 19 deg) and the hand
-sways at `--handheld-tremor` deg/s rms per axis (default 3; `0` is a steady
+sways at `--handheld-tremor` deg/s rms per axis (default 2; `0` is a steady
 hand), reproducible with `--handheld-seed`. The defaults are the first of the
-two real launches; the second began 7.3 deg up, 0.6 deg left and unrolled. The
-sway is three sinusoids per axis between 0.15 and 5 Hz and is fed through the
-launcher's kinematic lock, so the flight controller's IMU sees it as it saw the
-real hand.
+two real launches; the second began 7.3 deg up, 0.6 deg left and unrolled.
+
+The sway is three sinusoids per axis - in 0.08-0.2, 0.7-1.6 and 2.5-6 Hz, with
+15, 60 and 25 % of the rate power - rising from nothing over the first 2.5 s of
+aiming, and it is fed through the launcher's kinematic lock, so the flight
+controller's IMU sees it as it saw the real hand. Those bands are sized on the
+two launches themselves (`/fpv/target_los` of their bags, last 5 s before
+MISSION): the balloon moved in the image 0.8-1.6 deg rms, 0.2-0.3 deg of it
+fast, at 2-2.6 deg/s, and the craft's gyro rms was 1.2-3.6 deg/s per axis.
+Replaying this hand through the launcher (`airsim_hand_replay.py`) gives
+0.8-1.0 deg rms (0.2-0.3 fast), 1.9-2.5 deg/s and 1.5-2.5 deg/s, inside the two
+launches' range on every count. At any one moment the balloon is within 2.1 deg
+up or down and 3.5 deg left or right of where it is asked, in 99 of 100 flights
+at 2 deg/s. (Until 2026-12-16 60 % of the power was in 0.15-0.4 Hz and the sway
+was taken from wherever it stood at the first command: about twice the real
+wander, and a slow offset of 2-3.5 deg under the whole hold, so a launch asked
+7.3 deg up could be made at 3.)
+
+The scripted pilot fires when the balloon sits where the hand holds it, not at
+any phase of its wander: with `--handheld-launcher` it waits, for at most 20 s,
+for the tracker to have the balloon within 2 deg plus a quarter of the tremor of
+the asked image position for 0.5 s, then triggers MISSION. Both real launches
+were fired that way - the balloon within half a degree of its launch position
+over the 3 s before MISSION. A hand too rough to settle is launched from anyway
+and the record says so; a balloon lost from the tracker meanwhile ends the wait
+as a lost lock, not as the hand's fault.
 
 The camera is one axis above the nose, so rolling the craft swings it sideways -
 19 deg of roll is 24 deg of azimuth at the launch geometry - and the craft is
@@ -510,7 +543,9 @@ post-arm yaw check compares the estimator with the craft's own heading rather
 than the balloon bearing. The release records what the launch looked like in
 `report.json` (`intercept.launch_conditions`: the balloon's angle off the camera
 axis, where the tracker saw it in the image, the true attitude and body rate,
-the sway's rms) and the launcher's hand in `phases.launcher.handheld`.
+the sway's rms, and how the pilot's wait went - `hand_trigger`: seconds waited,
+tolerance, whether the balloon settled) and the launcher's hand in
+`phases.launcher.handheld`, its sway bands included.
 
 Hover and orbit use the same packaged `relative_imm_ukf_params.yaml` controller
 profile, and its bridge parameters are `apm_bridge/parameters/sitl_parameters.yaml`'s.
@@ -786,7 +821,7 @@ running simulator and writes the results and a summary:
 | Scenario (`--scenarios` key) | Balloon orbit | Desired closing speed | Launch |
 | --- | --- | --- | --- |
 | `acceptance` | 8 m at 2.5 m/s | 20 m/s | unlatched tray |
-| `handheld` | 8 m at 2.5 m/s | 20 m/s | hand-held launcher: balloon 9 deg up, 3.5 deg left, rolled 19 deg (alternating flight by flight with 7.3 / 0.6 / 0), sway 3 deg/s |
+| `handheld` | 8 m at 2.5 m/s | 20 m/s | hand-held launcher: balloon 9 deg up, 3.5 deg left, rolled 19 deg (alternating flight by flight with 7.3 / 0.6 / 0), sway 2 deg/s; the scripted pilot fires once the balloon sits where it is held |
 | `latch` | 10 m at 3 m/s | 60 m/s | tray held 0.5 s after the first command |
 | `fast` | 10 m at 3 m/s | 60 m/s | unlatched tray |
 | `user` | 20 m at 5 m/s | 40 m/s | unlatched tray |

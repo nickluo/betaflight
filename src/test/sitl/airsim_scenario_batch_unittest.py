@@ -106,7 +106,7 @@ class ScenarioBatchTest(unittest.TestCase):
             argv = batch.mission_command(scenario, index, "/tmp/b", SimpleNamespace(
                 config=Path("profile.yaml"), extra=[], host="127.0.0.1", rpc_port=41451))
             self.assertIn("--handheld-launcher", argv)
-            self.assertEqual(argv[argv.index("--handheld-tremor") + 1], "3.0")
+            self.assertEqual(argv[argv.index("--handheld-tremor") + 1], "2.0")   # the real hands' mean
             conditions.append((argv[argv.index("--handheld-target-up") + 1],
                                argv[argv.index("--handheld-target-left") + 1],
                                argv[argv.index("--handheld-roll") + 1]))
@@ -1101,6 +1101,7 @@ class ScenarioBatchTest(unittest.TestCase):
             self.assertIn("时间未记录", (root / "summary.md").read_text())
 
     def test_a_real_process_with_a_mission_script_name_is_found_stopped_and_time_filtered(self):
+        self.missions_alive_guard()
         with tempfile.TemporaryDirectory() as directory:
             script = Path(directory) / "airsim_balloon_target.py"
             script.write_text("import time\nwhile True:\n    time.sleep(0.2)\n")
@@ -1226,8 +1227,9 @@ class HandHeldBatchTest(unittest.TestCase):
     """The hand-held-launcher scenario's facts: the sway measured from the batch's own truth and
     the launch conditions the mission recorded, judged against the hand that was asked for."""
 
-    HAND = {"target_up_deg": 9.0, "target_left_deg": 3.5, "roll_deg": 19.0, "tremor_dps": 3.0,
-            "seed": 11}
+    HAND = {"target_up_deg": 9.0, "target_left_deg": 3.5, "roll_deg": 19.0, "tremor_dps": 2.0,
+            "seed": 11, "sway_bands": [[.08, .2, .15], [.7, 1.6, .6], [2.5, 6., .25]]}   # the hand of 2026-12-16
+    OLD_HAND = {k: v for k, v in HAND.items() if k != "sway_bands"}                   # the hand before it
 
     def write_truth(self, path, rate_dps=(1.7, 0.0, 0.0), start=0.0, end=6.0, hz=40.0, gap=None):
         """truth.csv rows with the craft turning at `rate_dps` about its own axes (a constant
@@ -1279,9 +1281,16 @@ class HandHeldBatchTest(unittest.TestCase):
                            "rth": {"outcome": "returned"}},
                 "error": None, "passed": True}
 
+    # The mission's record of a launch from the default hand (2 deg/s): the pilot waited for the
+    # balloon to settle within 2.5 deg of where it is held, and the hand swayed as asked.
     CONDITIONS = dict(camera_error_deg=10.1, truth_rpy_deg=[19.2, -50.1, 3.9],
-                      tracker_up_deg=8.9, tracker_left_deg=3.4, held_rate_rms_dps=[2.8, 3.2, 3.1],
-                      sway_rate_rms_dps=[2.9, 3.1, 3.0])
+                      tracker_up_deg=8.9, tracker_left_deg=3.4, held_rate_rms_dps=[2.4, 3.0, 2.2],
+                      sway_rate_rms_dps=[2.1, 2.3, 1.9],
+                      hand_trigger={"waited_s": 1.4, "tolerance_deg": 2.5, "within_tolerance": True})
+    NEVER_SETTLED = {"hand_trigger": {"waited_s": 20.0, "tolerance_deg": 2.5, "within_tolerance": False}}
+    # an older mission, or a pilot's own trigger: no record of a wait
+    UNWAITED = {"hand_trigger": None}
+    SECOND = dict(HAND, target_up_deg=7.3, target_left_deg=0.6, roll_deg=0.0)
 
     def analyze(self, directory, name, conditions=None, handheld=None):
         flight = ScenarioBatchTest.make_flight(
@@ -1297,77 +1306,140 @@ class HandHeldBatchTest(unittest.TestCase):
         self.assertAlmostEqual(f["launch_camera_error_deg"], 10.1)
         self.assertAlmostEqual(f["launch_roll_deg"], 19.2)
         self.assertAlmostEqual(f["launch_tracker_up_deg"], 8.9)
+        self.assertEqual(f["launch_hand_trigger"]["within_tolerance"], True)
         self.assertIsNone(batch.flight_problem(f))
         self.assertIn("手持发射", batch.handheld_note(f))
         self.assertIn("+8.9", batch.handheld_note(f))
-        self.assertIn("手抖 3.1°/s", batch.handheld_note(f))
+        self.assertIn("手抖 2.3°/s", batch.handheld_note(f))
         self.assertEqual(batch.handheld_problem(f), None)
 
-    def test_both_the_hand_and_the_craft_must_show_the_sway(self):
-        # The launched share is the model; the truth is what the craft did - but the craft's own
-        # motion carries the platform following the balloon, so it is only a witness once the
-        # asked sway stands clear of that (>= 4 deg/s).
+    def test_the_pilots_wait_bounds_the_launch_tightly(self):
+        # The pilot fired with the balloon within 2.5 deg of where it is held, so the tracker's
+        # angles at the launch cannot be far from the ask: 4 deg is allowed (that, plus what the
+        # hand moved them by before the record was taken). A swapped hold, a centred launch of
+        # the second real launch's 7.3 deg hold, and a hand that never settled are all told out.
         with tempfile.TemporaryDirectory() as directory:
-            f = self.analyze(directory, "handheld_r1", dict(self.CONDITIONS, sway_rate_rms_dps=[.2, .2, .2]))
-        self.assertIn("the hand swayed 0.2 deg/s", batch.handheld_problem(f))
-        # at the default hand the truth cannot tell a still craft from the platform's own aim:
-        # it is not judged there
-        f["launch_sway_dps"] = (2.5, 3.0, 2.8)
-        f["launch_sway_commanded_dps"] = (2.9, 3.1, 3.0)
-        self.assertIsNone(batch.handheld_problem(f))
-        f["launch_sway_dps"] = (0.0, 0.0, 0.0)
-        self.assertIsNone(batch.handheld_problem(f))
-        # a hand that clearly out-swings the platform is witnessed by the truth too
+            f = self.analyze(directory, "handheld_r1", dict(self.CONDITIONS, tracker_up_deg=-8.9))
+        self.assertIn("tracker saw the balloon", batch.handheld_problem(f))      # swapped: 17.9 deg
+        with tempfile.TemporaryDirectory() as directory:
+            f = self.analyze(directory, "handheld_r1", dict(self.CONDITIONS, tracker_up_deg=12.6))
+        self.assertIsNone(batch.handheld_problem(f))                            # 3.6 deg: inside 4
+        f = self.analyze(directory, "handheld_r2", dict(self.CONDITIONS, tracker_up_deg=13.4))
+        self.assertIn("tracker saw the balloon", batch.handheld_problem(f))      # 4.4 deg: not the hand
+        with tempfile.TemporaryDirectory() as directory:
+            f = self.analyze(directory, "handheld_r1",
+                             dict(self.CONDITIONS, camera_error_deg=2.6, tracker_up_deg=1.4,
+                                  tracker_left_deg=0.6, truth_rpy_deg=[0.5, -45.0, 1.0]), self.SECOND)
+        problem = batch.handheld_problem(f)
+        self.assertIn("tracker saw the balloon", problem)                        # launched near the axis
+        self.assertIn("deg off the camera axis", problem)                        # 2.6 is under the floor, 3.8
+        f = self.analyze(directory, "handheld_r5", dict(self.CONDITIONS, camera_error_deg=3.6,
+                                                        truth_rpy_deg=[0.5, -45.0, 1.0]), self.SECOND)
+        self.assertIn("deg off the camera axis", batch.handheld_problem(f))     # still under it
+        f = self.analyze(directory, "handheld_r6", dict(self.CONDITIONS, camera_error_deg=4.0,
+                                                        truth_rpy_deg=[0.5, -45.0, 1.0]), self.SECOND)
+        self.assertIsNone(batch.handheld_problem(f))                            # 0.2 over it: fine
+        f = self.analyze(directory, "handheld_r2",
+                         dict(self.CONDITIONS, camera_error_deg=8.9, tracker_up_deg=8.0,
+                              tracker_left_deg=-1.4, truth_rpy_deg=[0.5, -45.0, 1.0]), self.SECOND)
+        self.assertIsNone(batch.handheld_problem(f))                            # 0.7 / 2.0 off: the hand
+        f = self.analyze(directory, "handheld_r3", dict(self.CONDITIONS, **self.NEVER_SETTLED))
+        self.assertIn("did not settle", batch.handheld_problem(f))
+        f = self.analyze(directory, "handheld_r4",
+                         dict(self.CONDITIONS, **self.NEVER_SETTLED, truth_rpy_deg=[0.5, -45.0, 1.0]),
+                         self.SECOND)
+        self.assertIn("did not settle", batch.handheld_problem(f))
+
+    def test_without_a_record_of_the_wait_the_wander_of_the_hand_is_allowed(self):
+        # An older mission, or a pilot's own trigger, has no record of a wait: the balloon is
+        # then anywhere the hand's wander takes it at the launch instant (0.5 + 2 deg per deg/s
+        # of tremor, the 99th percentile of the launcher's replay and a little more), and past
+        # 10 deg the angles stop witnessing - the rest is still judged.
         rough = dict(self.HAND, tremor_dps=10.0)
         with tempfile.TemporaryDirectory() as directory:
             f = self.analyze(directory, "handheld_r1",
-                             dict(self.CONDITIONS, sway_rate_rms_dps=[9.8, 10.2, 9.9]), rough)
-        self.assertIsNone(batch.handheld_problem(f))       # no truth record: the hand's stands
-        f["launch_sway_dps"] = (1.4, 0.4, 1.1)             # the craft barely moved
-        self.assertIn("the craft moved 1.4 deg/s", batch.handheld_problem(f))
-        f["launch_sway_dps"] = (9.0, 10.0, 9.5)
-        self.assertIsNone(batch.handheld_problem(f))
+                             dict(self.CONDITIONS, tracker_up_deg=13.0, tracker_left_deg=7.0, **self.UNWAITED))
+            self.assertIsNone(batch.handheld_problem(f))                        # 4.0 / 3.5: inside 4.5
+            f = self.analyze(directory, "handheld_r2",
+                             dict(self.CONDITIONS, tracker_up_deg=14.0, tracker_left_deg=7.0, **self.UNWAITED))
+            self.assertIn("tracker saw the balloon", batch.handheld_problem(f))  # 5.0 deg: too far
+            f = self.analyze(directory, "handheld_r3",
+                             dict(self.CONDITIONS, tracker_up_deg=40.0, sway_rate_rms_dps=[9.8, 10.2, 9.9],
+                                  **self.UNWAITED), rough)
+            self.assertIsNone(batch.handheld_problem(f))                        # too rough: abstains
+            # 4 deg/s would allow 8.5 deg - as much as the second real hold (7.3): it abstains there already
+            f = self.analyze(directory, "handheld_r5",
+                             dict(self.CONDITIONS, tracker_up_deg=30.0, sway_rate_rms_dps=[4.1, 4.3, 3.9],
+                                  **self.UNWAITED), dict(self.HAND, tremor_dps=4.0))
+            self.assertIsNone(batch.handheld_problem(f))
+            f = self.analyze(directory, "handheld_r6",
+                             dict(self.CONDITIONS, tracker_up_deg=14.6, sway_rate_rms_dps=[3.1, 3.3, 2.9],
+                                  truth_rpy_deg=[22.6, -50.1, 3.9], **self.UNWAITED),
+                             dict(self.HAND, tremor_dps=3.0))
+            self.assertIsNone(batch.handheld_problem(f))                        # 3 deg/s: 5.6 up, 3.6 roll: inside 6.5 / 4.4
+            f = self.analyze(directory, "handheld_r7",
+                             dict(self.CONDITIONS, tracker_up_deg=15.6, sway_rate_rms_dps=[3.1, 3.3, 2.9],
+                                  truth_rpy_deg=[22.6, -50.1, 3.9], **self.UNWAITED),
+                             dict(self.HAND, tremor_dps=3.0))
+            self.assertIn("tracker saw the balloon", batch.handheld_problem(f))  # 6.6 up: outside 6.5
+            f = self.analyze(directory, "handheld_r4",
+                             dict(self.CONDITIONS, truth_rpy_deg=[40.0, -45.0, 1.0],
+                                  sway_rate_rms_dps=[9.8, 10.2, 9.9], **self.UNWAITED), rough)
+            self.assertIn("roll 40.0 deg", batch.handheld_problem(f))
 
-    def test_the_recorded_image_angles_are_checked_against_the_request(self):
-        # camera_error_deg is an unsigned angle: it cannot tell up from down. The tracker's own
-        # image angles can, and they are what the record keeps. The sway swings them by ~1.8 deg
-        # per deg/s, so the tolerance follows it (2.5 sigma) - a swapped or centred hold is still
-        # caught (18 deg and 10 deg away).
+    def test_a_launch_of_the_earlier_hand_is_allowed_its_own_wander(self):
+        # A record without sway_bands is the hand before 2026-12-16: twice the wander. What that
+        # hand held as asked reached 5.9 deg up and 8.1 deg left from the ask at 3 deg/s, so the
+        # allowances sized on today's hand (6.5 deg) must not be applied to it.
+        old = dict(self.OLD_HAND, tremor_dps=3.0)
+        flight = dict(self.CONDITIONS, tracker_up_deg=14.8, tracker_left_deg=11.0, truth_rpy_deg=[24.9, -50.1, 3.9],
+                      **self.UNWAITED)
         with tempfile.TemporaryDirectory() as directory:
-            f = self.analyze(directory, "handheld_r1", dict(self.CONDITIONS, tracker_up_deg=-8.9))
-        self.assertIn("tracker saw the balloon", batch.handheld_problem(f))
-        with tempfile.TemporaryDirectory() as directory:
-            f = self.analyze(directory, "handheld_r1",
-                             dict(self.CONDITIONS, tracker_up_deg=20.0, tracker_left_deg=12.0))
-        self.assertIsNone(batch.handheld_problem(f))       # 11 / 8.5 deg: the hand's own wander
-        with tempfile.TemporaryDirectory() as directory:
-            rough = dict(self.HAND, tremor_dps=10.0)
-            f = self.analyze(directory, "handheld_r1",
-                             dict(self.CONDITIONS, sway_rate_rms_dps=[9.8, 10.2, 9.9],
-                                  tracker_up_deg=30.0), rough)
-        self.assertIsNone(batch.handheld_problem(f))       # a rough hand wanders more
+            f = self.analyze(directory, "handheld_r1", flight, old)
+            self.assertIsNone(batch.handheld_problem(f))                        # 5.8 / 7.5 off, roll 5.9 off
+            self.assertEqual(batch.hand_wander(old)["image_per_dps"], 2.75)
+            f = self.analyze(directory, "handheld_r2", dict(flight, tracker_up_deg=18.5), old)
+        self.assertIn("tracker saw the balloon", batch.handheld_problem(f))      # 9.5 deg up: too far even so
+        self.assertEqual(batch.hand_wander(self.HAND)["image_per_dps"], 2.0)
 
-    def test_the_axis_offset_floor_follows_the_hand(self):
-        # The recorded camera error is one sample of a swaying hold: at the shipped 7.3 / 0.6
-        # condition and tremor 3 the sway alone can take it to ~3 deg, below half the offset -
-        # a launch held exactly as asked must not be flagged for that.
-        second = dict(self.HAND, target_up_deg=7.3, target_left_deg=0.6, roll_deg=0.0)
+    def test_the_record_says_which_hand_flew(self):
+        from airsim_launcher import HandHeldLaunch
+        bands = HandHeldLaunch(9.0, 3.5, 19.0, 2.0, seed=11).description()
+        self.assertEqual({k: bands[k] for k in ("target_up_deg", "target_left_deg", "roll_deg", "tremor_dps", "seed")},
+                         {k: self.HAND[k] for k in ("target_up_deg", "target_left_deg", "roll_deg", "tremor_dps", "seed")})
+        self.assertEqual(batch.hand_wander(bands)["image_per_dps"], 2.0)         # known to the batch
+
+    def test_an_unsettled_wait_is_reported_after_where_the_balloon_was(self):
         with tempfile.TemporaryDirectory() as directory:
             f = self.analyze(directory, "handheld_r1",
-                             dict(self.CONDITIONS, camera_error_deg=3.2, truth_rpy_deg=[0.4, -50.1, 3.9]),
-                             second)
-        self.assertIsNone(batch.handheld_problem(f))
+                             dict(self.CONDITIONS, camera_error_deg=2.6, tracker_up_deg=1.4, tracker_left_deg=0.6,
+                                  truth_rpy_deg=[0.5, -45.0, 1.0], **self.NEVER_SETTLED), self.SECOND)
+        label = batch.problem_label(batch.handheld_problem(f))
+        self.assertIn("tracker saw the balloon", label)                         # it leads the line
+        self.assertIn("did not settle", batch.handheld_problem(f))               # and is still reported
+
+    def test_the_axis_offset_floor_without_a_wait_follows_the_hand(self):
+        # One sample of a swaying hold can be near the axis although the balloon is held off it:
+        # at the 7.3 / 0.6 condition and 3 deg/s the replay's lowest 1 in 100 is 4.4 deg, and
+        # the floor leaves room below that. A launch held as asked must not be flagged; an
+        # auto-aimed one still is.
+        steady = dict(self.SECOND, tremor_dps=3.0)
         with tempfile.TemporaryDirectory() as directory:
             f = self.analyze(directory, "handheld_r1",
-                             dict(self.CONDITIONS, camera_error_deg=.3, truth_rpy_deg=[0.4, -50.1, 3.9]),
-                             second)
+                             dict(self.CONDITIONS, camera_error_deg=3.2, truth_rpy_deg=[0.4, -50.1, 3.9],
+                                  **self.UNWAITED), steady)
+            self.assertIsNone(batch.handheld_problem(f))
+            f = self.analyze(directory, "handheld_r2",
+                             dict(self.CONDITIONS, camera_error_deg=.3, truth_rpy_deg=[0.4, -50.1, 3.9],
+                                  **self.UNWAITED), steady)
         self.assertIn("deg off the camera axis", batch.handheld_problem(f))   # an auto-aimed hold
 
     def test_the_roll_tolerance_follows_the_asked_sway(self):
-        # The sway moves the roll by 0.7 deg per deg/s of tremor: a fixed tolerance would flag a
-        # rough hand that was held exactly as asked.
+        # The hand's wander moves the roll (0.5 + 1.3 deg per deg/s of tremor, its 99th percentile
+        # and a little more): a fixed tolerance would flag a rough hand that was held as asked.
         rough = dict(self.HAND, tremor_dps=10.0)
-        rough_sway = dict(self.CONDITIONS, sway_rate_rms_dps=[9.8, 10.2, 9.9])
+        rough_sway = dict(self.CONDITIONS, sway_rate_rms_dps=[9.8, 10.2, 9.9],
+                          hand_trigger={"waited_s": 3.0, "tolerance_deg": 4.5, "within_tolerance": True})
         with tempfile.TemporaryDirectory() as directory:
             f = self.analyze(directory, "handheld_r1",
                              dict(rough_sway, truth_rpy_deg=[27.0, -50.1, 3.9]), rough)
@@ -1375,6 +1447,12 @@ class HandHeldBatchTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             f = self.analyze(directory, "handheld_r1", dict(self.CONDITIONS, truth_rpy_deg=[27.0, -50.1, 3.9]))
         self.assertIn("roll 27.0 deg", batch.handheld_problem(f))   # not at the default hand
+        with tempfile.TemporaryDirectory() as directory:
+            f = self.analyze(directory, "handheld_r2", dict(self.CONDITIONS, truth_rpy_deg=[22.0, -50.1, 3.9]))
+        self.assertIsNone(batch.handheld_problem(f))                # 3.0 off, inside 3.1
+        with tempfile.TemporaryDirectory() as directory:
+            f = self.analyze(directory, "handheld_r3", dict(self.CONDITIONS, truth_rpy_deg=[22.3, -50.1, 3.9]))
+        self.assertIn("roll 22.3 deg", batch.handheld_problem(f))   # 3.3 off: 0.2 over it
 
     def test_a_held_flight_in_another_scenario_is_judged_too(self):
         # The hand is judged from what the launcher recorded, not only from the scenario's name.

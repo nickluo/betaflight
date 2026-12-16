@@ -102,9 +102,9 @@ SCENARIOS = {
         "acceptance", "验收", "轨道 8 m @ 2.5 m/s,期望闭合 20 m/s,无锁托盘", False,
         ("--balloon-orbit-radius", "8.0", "--balloon-orbit-speed", "2.5", "--guidance-speed", "20.0")),
     "handheld": Scenario(
-        "handheld", "手持发射器", "验收几何,手持发射器(气球偏出画面中心、带滚转、手抖 3°/s)", False,
+        "handheld", "手持发射器", "验收几何,手持发射器(气球偏出画面中心、带滚转、手抖 2°/s)", False,
         ("--balloon-orbit-radius", "8.0", "--balloon-orbit-speed", "2.5", "--guidance-speed", "20.0",
-         "--handheld-launcher", "--handheld-tremor", "3.0"), HANDHELD_CONDITIONS),
+         "--handheld-launcher", "--handheld-tremor", "2.0"), HANDHELD_CONDITIONS),
     "latch": Scenario(
         "latch", "卡扣", "轨道 10 m @ 3 m/s,期望闭合 60 m/s,托盘保持 0.5 s 后释放", False,
         ("--balloon-orbit-radius", "10.0", "--balloon-orbit-speed", "3.0", "--guidance-speed", "60.0",
@@ -487,6 +487,9 @@ def analyze_flight(flight_dir, scenario, config=None):
         launch_roll_deg=rpy[0] if rpy else None,
         launch_held_rate_dps=finite_tuple(conditions.get("held_rate_rms_dps"), 3),
         launch_sway_commanded_dps=finite_tuple(conditions.get("sway_rate_rms_dps"), 3),
+        # the pilot's wait for a settled hand: {waited_s, tolerance_deg, within_tolerance} or None
+        launch_hand_trigger=(conditions.get("hand_trigger")
+                             if isinstance(conditions.get("hand_trigger"), dict) else None),
         launch_tracker_up_deg=number(conditions.get("tracker_up_deg")),
         launch_tracker_left_deg=number(conditions.get("tracker_left_deg")))
     # The launch phase is only judged on flights that engaged: a flight that stopped before
@@ -595,16 +598,47 @@ def flight_problem(flight):
     return None
 
 
-HANDHELD_ROLL_SLACK_DEG = 2.0          # plus 2.5 sigma of the sway's own roll
-HANDHELD_SWAY_SIGMA_PER_DPS = 0.7      # the sway's roll rms (deg) per deg/s of tremor
-# The image position moves about 1.8 deg per deg/s of tremor at the held attitude (the roll
-# sway swings the camera axis sideways), so the same 2.5 sigma rule applies, capped: beyond this
-# the tracker's angles cannot tell a different hold from the hand's own wander.
-HANDHELD_IMAGE_SIGMA_PER_DPS = 1.8
-HANDHELD_IMAGE_TOLERANCE_DEG = 2.0
-# Beyond this the sway itself wanders the image more than any hold could be told apart from it
-# (the image is 72 deg wide): the angles are then not a witness and the check abstains.
-HANDHELD_IMAGE_CHECK_MAX_DEG = 30.0
+# The pilot fires when the balloon has settled where the hand holds it (the mission's
+# hand_trigger record): the tracker's angles were then within its tolerance of the ask, plus
+# what the hand moved them by before the launch record was taken a moment later.
+HANDHELD_SETTLED_SLACK_DEG = 1.5
+# Without that record (a pilot's own trigger, an older mission) the balloon is anywhere the
+# hand's wander takes it at the launch instant, and what is allowed is sized on the hand that
+# flew. The launcher records its sway bands (phases.launcher.handheld.sway_bands); these are the
+# bands of 2026-12-16. Replay of that hand (airsim_hand_replay.py in this directory: both real
+# launches' conditions, the acceptance geometry, 96 seeds round the orbit), 99th percentile of
+# how far a launch held exactly as asked sits from the ask at one instant, and a little more,
+# at 1.2 / 2 / 3 / 4.2 / 6 deg/s of tremor:
+#   roll                                   1.3 / 2.1 / 3.1 / 4.4 / 6.2 deg
+#   image position, up or down             1.3 / 2.1 / 3.1 / 4.4 / 6.3 deg
+#   image position, left or right          2.1 / 3.5 / 5.2 / 7.3 / 10.3 deg
+#     (the yaw and the roll sway both move it there; only the pitch sway moves it up or down)
+#   camera-axis error, lowest 1 in 100:    first hold 8.4 / 7.5 / 6.4 / 5.1 / 3.1 deg
+#                                          second hold 6.1 / 5.3 / 4.4 / 3.3 / 2.1 deg
+# A record without sway_bands is the hand before that day (60 % of its power in 0.15-0.4 Hz:
+# twice the wander, and a slow offset under the whole hold), sized the same way when it flew:
+# roll 1.0 + 1.7, image 0.5 + 2.75, floor 0.5 * offset - 0.9, all per deg/s of tremor.
+# Past `image_max` the allowance is as large as the hold asked for (7.3 deg up in the second
+# real launch) and the angles could no longer tell a centred hold from it: they abstain.
+HANDHELD_SWAY_BANDS_2026_12_16 = ((.08, .2, .15), (.7, 1.6, .6), (2.5, 6., .25))
+HANDHELD_WANDER = {
+    "2026-12-16": dict(roll_slack=.5, roll_per_dps=1.3, image_slack=.5, image_per_dps=2.0,
+                       floor_per_dps=1.2, image_max=7.0),
+    "before": dict(roll_slack=1.0, roll_per_dps=1.7, image_slack=.5, image_per_dps=2.75,
+                   floor_per_dps=.9, image_max=10.0),
+}
+
+
+def hand_wander(handheld):
+    """What a launch held exactly as asked is allowed to sit from the ask, for the hand that flew
+    (see HANDHELD_WANDER)."""
+    bands = handheld.get("sway_bands")
+    try:
+        flown = tuple(tuple(float(v) for v in band) for band in bands) if bands is not None else None
+    except (TypeError, ValueError):
+        flown = None
+    return HANDHELD_WANDER["2026-12-16" if flown == HANDHELD_SWAY_BANDS_2026_12_16 else "before"]
+
 # The craft's own motion carries the platform following the orbiting balloon (about 1.5 deg/s
 # here), so it can only witness the hand's sway when that clearly exceeds it.
 HANDHELD_TRACKING_FLOOR_DPS = 4.0
@@ -626,25 +660,39 @@ def handheld_problem(flight):
                         number(asked.get("target_left_deg")) or 0.0)
     wanted_roll, wanted_sway = number(asked.get("roll_deg")), number(asked.get("tremor_dps"))
     faults = []
-    # The recorded angle is one sample of a swaying hold (about 0.9 deg per deg/s of tremor), so
-    # the floor on it moves with the hand; it only has to tell "held off the axis" from
-    # "auto-aimed onto it" (the image angles below do the finer work).
-    floor = max(1.0, .5 * offset - 2.25 * (wanted_sway or 0.0))
+    wander = hand_wander(asked)
+    up, left = flight.get("launch_tracker_up_deg"), flight.get("launch_tracker_left_deg")
+    asked_up, asked_left = number(asked.get("target_up_deg")) or 0.0, number(asked.get("target_left_deg")) or 0.0
+    trigger = flight.get("launch_hand_trigger")
+    gate = number(trigger.get("tolerance_deg")) if isinstance(trigger, dict) else None
+    unsettled = None
+    if gate is not None:
+        # The pilot fired with the balloon within `gate` of where it is held (or gave up waiting):
+        # both image angles and the angle off the axis are then bounded by that, tightly.
+        if not trigger.get("within_tolerance"):
+            unsettled = (f"the balloon did not settle within {gate:.1f} deg of the hold before the trigger "
+                         f"(waited {number(trigger.get('waited_s')) or 0.0:.0f} s)")
+        image_tolerance = gate + HANDHELD_SETTLED_SLACK_DEG
+        floor = max(1.0, math.hypot(max(asked_up - gate, 0.0), max(asked_left - gate, 0.0)) - 1.0)
+    else:
+        # The recorded angle is one sample of a hand that wanders a degree or two from where it
+        # is asked, so the floor on it moves with the hand; it only has to tell "held off the
+        # axis" from "auto-aimed onto it" (the image angles below do the finer work).
+        floor = max(1.0, .5 * offset - wander["floor_per_dps"] * (wanted_sway or 0.0))
+        image_tolerance = wander["image_slack"] + wander["image_per_dps"] * (wanted_sway or 0.0)
+        if image_tolerance > wander["image_max"]:
+            image_tolerance = None                    # too rough a hand for the angles to witness
     if shown is None or shown < floor:
         faults.append(f"balloon {fmt(shown, '.1f')} deg off the camera axis, "
                       f"{offset:.1f} deg asked (at least {floor:.1f} expected)")
-    roll_tolerance = HANDHELD_ROLL_SLACK_DEG + 2.5 * HANDHELD_SWAY_SIGMA_PER_DPS * (wanted_sway or 0.0)
+    roll_tolerance = wander["roll_slack"] + wander["roll_per_dps"] * (wanted_sway or 0.0)
     if rolled is None or wanted_roll is None or abs(rolled - wanted_roll) > roll_tolerance:
         faults.append(f"roll {fmt(rolled, '.1f')} deg, {fmt(wanted_roll, '.1f')} deg asked")
-    up, left = flight.get("launch_tracker_up_deg"), flight.get("launch_tracker_left_deg")
-    image_tolerance = (HANDHELD_IMAGE_TOLERANCE_DEG
-                       + 2.5 * HANDHELD_IMAGE_SIGMA_PER_DPS * (wanted_sway or 0.0))
-    if (up is not None and left is not None
-            and image_tolerance <= HANDHELD_IMAGE_CHECK_MAX_DEG):
-        if (abs(up - (number(asked.get("target_up_deg")) or 0.0)) > image_tolerance
-                or abs(left - (number(asked.get("target_left_deg")) or 0.0)) > image_tolerance):
-            faults.append(f"tracker saw the balloon {up:+.1f} up / {left:+.1f} left, "
-                          f"{asked.get('target_up_deg', 0):g} / {asked.get('target_left_deg', 0):g} asked")
+    if up is not None and left is not None and image_tolerance is not None:
+        if abs(up - asked_up) > image_tolerance or abs(left - asked_left) > image_tolerance:
+            # first: where the balloon actually was is what the summary's short line must carry
+            faults.insert(0, f"tracker saw the balloon {up:+.1f} up / {left:+.1f} left, "
+                             f"{asked.get('target_up_deg', 0):g} / {asked.get('target_left_deg', 0):g} asked")
     if wanted_sway:
         if truth_sway is None and commanded is None:
             faults.append("sway not measured")
@@ -658,6 +706,8 @@ def handheld_problem(flight):
             if commanded is not None and max(commanded) < .5 * wanted_sway:
                 faults.append(f"the hand swayed {max(commanded):.1f} deg/s rms, "
                               f"{wanted_sway:g} asked")
+    if unsettled is not None:
+        faults.append(unsettled)          # last: where the balloon was comes first in the summary
     return "hand-held launch: " + "; ".join(faults) if faults else None
 
 
@@ -792,9 +842,12 @@ def render_summary(meta, flights, stats, verdicts, criteria):
               "- 悬停交接固定在气球轨道相位 0° 交接(离起飞点最远的轨道点,气球以全速横穿视线);"
               "备注里的相位取自 MISSION 确认时刻,触发本身约 0.65 s,所以比要求的相位晚几度。",
               "- 返航全部返回;没有不能算作正常完成的架次(超时、气球脚本退出、仿真物理发散等)。",
-              "- 手持发射器场景每架都按要求的条件发射:发射时气球偏离光轴不小于要求值的一半(记下的是一次手抖中的样本,"
-              "下限按手抖放宽)、跟踪器看到的画面位置与要求一致、滚转与要求值相差不超过 2° 加手抖的 2.5 个标准差、"
-              "发射前机体和手都确有要求的抖动(取自任务脚本的发射记录和本批次的真值记录),否则该架不算正常完成。", "",
+              "- 手持发射器场景每架都按要求的条件发射,并且发射前手和机体都确有要求的抖动(取自任务脚本的发射记录和本批次的真值记录),"
+              "否则该架不算正常完成。有操作手等待记录的架次(本版本的任务脚本):先等气球稳在手持位置附近(默认手抖 2°/s 时 2.5° 内、"
+              "稳 0.5 s)才触发,发射时跟踪器看到的画面位置与要求值相差不超过 4°、偏离光轴的角度不低于由手持位置和该容差算出的下限"
+              "(默认时第一档 5.6°、第二档 3.8°)、滚转相差不超过 3.1°。没有等待记录的架次(飞行员自己触发,或旧版任务脚本)按手的"
+              "游走范围判:画面位置与要求值相差不超过 0.5° 加每 deg/s 手抖 2°、滚转不超过 0.5° 加每 deg/s 1.3°,"
+              "放宽到 7° 以上时画面位置不再作证(2026-12-16 之前的手是 2.75°、1.7°、10°)。", "",
               "## 逐架次", "",
               "| 架次 | 结果 | 最近距离 | 撞前脱靶 | 上/下 | 横向 | 到靶 | 发射段 | 返航 | 备注 |",
               "|---|---|---|---|---|---|---|---|---|---|"]

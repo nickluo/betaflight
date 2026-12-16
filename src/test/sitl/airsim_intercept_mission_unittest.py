@@ -258,6 +258,74 @@ class InterceptMissionTest(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "rate profile did not load"):
             test.verify_rate_profile()
 
+    def test_fc_cli_lines_are_provisioned_after_the_mission_configuration(self):
+        test = self.make_mission()
+        test.launcher, test.geo_origin = None, None
+        self.assertEqual(test.fc_config_lines(), list(mission.SITL_CONFIG_BASE))
+        test.args = SimpleNamespace(fc_cli=["feature -AIRMODE", "set blackbox_device = VIRTUAL"])
+        lines = test.fc_config_lines()
+        self.assertEqual(lines[:len(mission.SITL_CONFIG_BASE)], list(mission.SITL_CONFIG_BASE))
+        self.assertEqual(lines[len(mission.SITL_CONFIG_BASE):],
+                         ["feature -AIRMODE", "set blackbox_device = VIRTUAL"])
+
+    def test_fc_cli_repeats_keep_their_order_and_are_whitespace_normalised(self):
+        self.assertEqual(mission.normalize_fc_cli(["  set   p_yaw = 28 ", "feature   -AIRMODE",
+                                                   "set i_yaw=46"]),
+                         ["set p_yaw = 28", "feature -AIRMODE", "set i_yaw=46"])
+        self.assertEqual(mission.normalize_fc_cli("feature -AIRMODE"), ["feature -AIRMODE"])
+        self.assertEqual(mission.normalize_fc_cli([]), [])
+
+    def test_fc_cli_rejects_anything_but_configuration_lines(self):
+        for bad in ("", "   ", "defaults", "save", "reboot", "get p_roll", "diff", "status",
+                    "profile 1", "# feature -AIRMODE", ["set p_yaw = 28", "defaults"]):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                mission.normalize_fc_cli(bad)
+        with tempfile.TemporaryDirectory() as directory, \
+                contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as error, \
+                patch.object(mission, "InterceptMission") as run:
+            binary = Path(directory) / "sitl.elf"
+            binary.touch()
+            mission.parse_arguments(["--binary", str(binary), "--eeprom", str(binary),
+                                     "--fc-cli", "defaults"])
+        self.assertEqual(error.exception.code, 2)
+        run.assert_not_called()
+
+    def test_fc_cli_changes_the_rate_profile_the_mission_verifies(self):
+        with tempfile.TemporaryDirectory() as directory:
+            binary = Path(directory) / "sitl.elf"
+            binary.touch()
+            args = mission.parse_arguments(
+                ["--binary", str(binary), "--eeprom", str(binary),
+                 "--fc-cli", "set p_yaw = 28", "--fc-cli", "set i_yaw=46"])
+            self.assertEqual(args.fc_cli, ["set p_yaw = 28", "set i_yaw=46"])
+        self.assertEqual(mission.expected_rate_pid(mission.SITL_CONFIG_BASE),
+                         [37, 62, 22, 32, 57, 22, 10, 0, 0])
+        self.assertEqual(mission.expected_rate_pid([*mission.SITL_CONFIG_BASE, *args.fc_cli]),
+                         [37, 62, 22, 32, 57, 22, 28, 46, 0])   # the later line wins
+        test = self.make_mission()
+        test.args = args
+        test.msp_request = Mock(return_value=bytes([37, 62, 22, 32, 57, 22, 28, 46, 0]))
+        test.verify_rate_profile()
+        self.assertEqual(test.report["flight_controller_rate_pid"]["yaw"], {"p": 28, "i": 46, "d": 0})
+        test.msp_request = Mock(return_value=bytes([37, 62, 22, 32, 57, 22, 10, 0, 0]))
+        with self.assertRaisesRegex(RuntimeError, "rate profile did not load"):
+            test.verify_rate_profile()
+
+    def test_yaml_fc_cli_takes_a_line_or_a_list_and_cli_lines_are_added(self):
+        args = self.parse_config("fc_cli: 'feature -AIRMODE'\n")
+        self.assertEqual(args.fc_cli, ["feature -AIRMODE"])
+        args = self.parse_config("fc_cli: ['feature -AIRMODE', 'set p_yaw = 28']\n",
+                                 ["--fc-cli", "set blackbox_device = VIRTUAL"])
+        self.assertEqual(args.fc_cli, ["feature -AIRMODE", "set p_yaw = 28",
+                                       "set blackbox_device = VIRTUAL"])
+        for text in ("fc_cli: 28", "fc_cli: [28]", "fc_cli: ['ok', 28]", "fc_cli: ['defaults']",
+                     "fc_cli: ''"):
+            with self.subTest(text=text), contextlib.redirect_stderr(io.StringIO()), \
+                    self.assertRaises(SystemExit) as error, patch.object(mission, "InterceptMission") as run:
+                self.parse_config(text)
+            self.assertEqual(error.exception.code, 2)
+            run.assert_not_called()
+
     def test_arm_switch_stays_low_until_firmware_checks_clear(self):
         test = self.make_mission()
         test.rc = Mock()
@@ -2812,7 +2880,7 @@ class HandHeldLaunchMissionTest(unittest.TestCase):
         test.launcher = None
         self.assertEqual(test.launch_conditions(), {
             "camera_error_deg": None, "truth_rpy_deg": None, "truth_angular_velocity_dps": None,
-            "held_rate_rms_dps": None, "sway_rate_rms_dps": None})
+            "held_rate_rms_dps": None, "sway_rate_rms_dps": None, "hand_trigger": None})
         test.ros_iface = SimpleNamespace(target_los=SimpleNamespace(
             header=SimpleNamespace(frame_id=""), twist=SimpleNamespace(linear=(0, 0, 0))))
         self.assertNotIn("tracker_up_deg", test.launch_conditions())
@@ -2880,6 +2948,148 @@ class HandHeldLaunchMissionTest(unittest.TestCase):
             test.post_arm_yaw_check()
         test.rc.set.assert_called()
 
+    @staticmethod
+    def image(up, left):
+        """A /fpv/target_los with the balloon `up` above and `left` left of the image centre."""
+        return SimpleNamespace(header=SimpleNamespace(frame_id="camera_flu"),
+                               twist=SimpleNamespace(linear=SimpleNamespace(
+                                   x=0.0, y=-math.radians(up), z=math.radians(left))))
+
+    def held_mission(self, offsets, tremor=2.0):
+        """A hand-held mission whose tracker reports the balloon at the given (up, left) offsets
+        from where it is held, one per sample of the pilot's wait (the last one repeats)."""
+        test = self.make_mission()
+        test.launcher = SimpleNamespace(handheld=self.held(tremor=tremor))
+        test.ros_iface = SimpleNamespace(tracker_state=2)
+        test.sample = Mock()
+        test.hand_offset_deg = Mock(side_effect=itertools.chain(offsets, itertools.repeat(offsets[-1]))
+                                    if isinstance(offsets, (tuple, list)) else offsets)
+        return test
+
+    @patch.object(mission.time, "sleep")
+    @patch.object(mission.time, "monotonic", side_effect=itertools.count(1, .1))
+    def test_the_pilot_fires_once_the_balloon_sits_where_it_is_held(self, _clock, _sleep):
+        test = self.held_mission([4.0, 3.1, 2.2, 1.8, 2.4, 9.9])     # wander, then settled at 2.2
+        info = test.wait_for_the_hand()
+        self.assertTrue(info["within_tolerance"])
+        self.assertAlmostEqual(info["tolerance_deg"], 2.5)          # 2 deg and a quarter of the tremor
+        self.assertGreaterEqual(info["waited_s"], .5)               # it dwelt there
+        self.assertEqual(test.launch_conditions()["hand_trigger"], info)
+        self.assertEqual(test.sample.call_count, 5)                 # two outside, half a second inside
+
+    @patch.object(mission.time, "sleep")
+    @patch.object(mission.time, "monotonic", side_effect=itertools.count(1, .1))
+    def test_a_hand_that_never_settles_is_launched_from_and_recorded(self, _clock, _sleep):
+        test = self.held_mission(itertools.cycle([2.4, 3.0]))       # in and out: never for the dwell
+        info = test.wait_for_the_hand()
+        self.assertFalse(info["within_tolerance"])
+        # 20 s: the replayed hand settles within 2 s in 95 of 100 flights up to 3 deg/s and
+        # within 5.4 s at 6, so this leaves a rough hand its chance and a flight its 500 s budget
+        self.assertEqual(mission.HAND_TRIGGER_WAIT_S, 20.0)
+        self.assertGreaterEqual(info["waited_s"], 19.8)
+        self.assertLessEqual(info["waited_s"], 21.0)
+        self.assertEqual(test.launch_conditions()["hand_trigger"], info)
+
+    @patch.object(mission.time, "sleep")
+    @patch.object(mission.time, "monotonic", side_effect=itertools.count(1, .1))
+    def test_a_balloon_lost_during_the_wait_is_not_blamed_on_the_hand(self, _clock, _sleep):
+        # The lock was good when the wait began. A balloon lost meanwhile ends the wait as what
+        # it is - not as "the hand did not settle" - and nothing is launched at it.
+        test = self.held_mission(itertools.cycle([1.0]))
+        test.ros_iface.tracker_state = 3
+        with self.assertRaisesRegex(RuntimeError, "vision lock lost while waiting for the hand"):
+            test.wait_for_the_hand()
+        # a flicker shorter than the grace does not: the wait goes on
+        test = self.held_mission(itertools.cycle([1.0]))
+        test.ros_iface.tracker_state = 3
+        original = test.sample
+        flicker = itertools.count()
+
+        def state_flips():
+            original()
+            test.ros_iface.tracker_state = 3 if next(flicker) < 5 else 2     # 0.5 s lost, then back
+        test.sample = Mock(side_effect=state_flips)
+        info = test.wait_for_the_hand()
+        self.assertTrue(info["within_tolerance"])
+
+    def test_a_tracker_that_stopped_leaving_its_last_reading_standing_does_not_settle_the_hand(self):
+        # The tracker's thread can die with its last valid LOS still published: a reading older
+        # than TRACKER_LOS_MAX_AGE_S is no reading.
+        test = self.make_mission()
+        test.launcher = SimpleNamespace(handheld=self.held())
+        now = SimpleNamespace(nanoseconds=10_000_000_000)
+        los = self.image(8.6, 3.1)
+        los.header.stamp = SimpleNamespace(sec=10, nanosec=0)
+        clock = SimpleNamespace(get_clock=Mock(return_value=SimpleNamespace(now=Mock(return_value=now))))
+        test.ros_iface = SimpleNamespace(target_los=los, **vars(clock))
+        self.assertAlmostEqual(test.hand_offset_deg(), .4)
+        now.nanoseconds = 10_900_000_000                         # 0.9 s later: still a reading
+        self.assertAlmostEqual(test.hand_offset_deg(), .4)
+        now.nanoseconds = 11_000_000_000                         # TRACKER_LOS_MAX_AGE_S: the last accepted
+        self.assertAlmostEqual(test.hand_offset_deg(), .4)
+        now.nanoseconds = 11_200_000_000                         # 0.2 s more: frozen
+        self.assertIsNone(test.hand_offset_deg())
+        self.assertIsNone(test.tracker_image_deg())
+        self.assertEqual(test.tracker_image_deg(max_age_s=None), (8.6, 3.1))   # the reading itself
+
+    def test_the_wait_is_sized_by_the_hand_and_skipped_without_one(self):
+        for tremor, tolerance in ((0.0, 2.0), (2.0, 2.5), (12.0, 5.0)):
+            with self.subTest(tremor=tremor):
+                test = self.make_mission()
+                test.launcher = SimpleNamespace(handheld=self.held(tremor=tremor))
+                self.assertAlmostEqual(test.hand_trigger_tolerance_deg(), tolerance)
+        test = self.make_mission()
+        test.launcher = SimpleNamespace(handheld=None)
+        test.ros_iface = SimpleNamespace(target_los=self.image(7.1, 3.0))
+        self.assertIsNone(test.hand_trigger_tolerance_deg())
+        self.assertIsNone(test.hand_offset_deg())                  # nothing is asked of a hand
+
+    def test_the_offset_is_measured_from_where_the_hand_holds_the_balloon(self):
+        test = self.make_mission()
+        test.launcher = SimpleNamespace(handheld=self.held())      # 9.0 up, 3.5 left
+        test.ros_iface = SimpleNamespace(target_los=self.image(7.1, -2.6))
+        self.assertAlmostEqual(test.hand_offset_deg(), max(abs(7.1 - 9.0), abs(-2.6 - 3.5)))
+        test.ros_iface = SimpleNamespace(target_los=self.image(8.6, 3.1))
+        self.assertAlmostEqual(test.hand_offset_deg(), .4)
+        lost = self.image(8.6, 3.1)
+        lost.header.frame_id = ""                                  # the tracker lost the balloon
+        test.ros_iface = SimpleNamespace(target_los=lost)
+        self.assertIsNone(test.hand_offset_deg())
+        test.ros_iface = None
+        self.assertIsNone(test.tracker_image_deg())
+
+    def test_only_a_scripted_hand_held_launch_waits_for_the_hand(self):
+        class AfterTheWait(Exception):
+            pass
+
+        class Interface:
+            tracker_state = 2
+            mission_event = None
+
+            @property
+            def control_sequence(self):                            # read right after the wait
+                raise AfterTheWait()
+
+        def waits(launcher, trigger_mission):
+            test = self.make_mission()
+            test.launcher, test.ros_iface = launcher, Interface()
+            test.client = SimpleNamespace(getMultirotorState=Mock(return_value=SimpleNamespace(timestamp=0)))
+            test.wait_for_the_hand = Mock(return_value={})
+            stages = []
+            original = test.wait_for_the_hand
+
+            def waiting():
+                stages.append(test.stage)                       # what the supervision believes meanwhile
+                return original()
+            test.wait_for_the_hand = Mock(side_effect=waiting)
+            with self.assertRaises(AfterTheWait):
+                test.run_intercept(trigger_mission=trigger_mission)
+            return test.wait_for_the_hand.call_count, stages
+        held = SimpleNamespace(handheld=self.held())
+        self.assertEqual(waits(held, True), (1, ["track"]))   # the scripted pilot waits, craft still held
+        self.assertEqual(waits(held, False), (0, []))         # a pilot's own MISSION does not
+        self.assertEqual(waits(SimpleNamespace(handheld=None), True), (0, []))
+        self.assertEqual(waits(None, True), (0, []))
 
 if __name__ == "__main__":
     unittest.main()

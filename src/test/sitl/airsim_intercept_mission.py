@@ -44,6 +44,7 @@ import hashlib
 import json
 import math
 import os
+import re
 import shutil
 import signal
 import shlex
@@ -86,6 +87,16 @@ VEHICLE = "Copter"
 TARGET = "TargetDrone"
 LINK_WAIT = 30.0
 TRACK_LOCK_WAIT = 45.0
+# A tracker reading older than this is a tracker that has stopped (its LOS lags 35-165 ms in flight).
+TRACKER_LOS_MAX_AGE_S = 1.0
+# Hand-held launcher, scripted trigger: the pilot fires when the balloon sits where they hold it,
+# not at any phase of the hand's wander. Both real launches (2026-12-11) were within half a degree
+# of their launch position over the 3 s before MISSION.
+HAND_TRIGGER_TOLERANCE_DEG = 2.0       # from where the hand is asked to keep the balloon, plus
+HAND_TRIGGER_TREMOR_SHARE = 0.25       # a quarter of the tremor (deg per deg/s)
+HAND_TRIGGER_DWELL_S = 0.5
+HAND_TRIGGER_WAIT_S = 20.0
+LOST_LOCK_GRACE_S = 2.0                # as long as the engagement gives a lost target
 MISSION_WAIT = 100.0
 RTH_WAIT = 240.0
 # A return has landed when the craft comes to rest on a surface this close to home, horizontally
@@ -993,7 +1004,8 @@ class InterceptMission:
         self.workdir.mkdir(parents=True, exist_ok=False)
         log(f"artifacts: {self.workdir}")
         self.report["inputs"] = {
-            "firmware_sha256": hashlib.sha256(self.args.binary.read_bytes()).hexdigest()}
+            "firmware_sha256": hashlib.sha256(self.args.binary.read_bytes()).hexdigest(),
+            "fc_cli": list(getattr(self.args, "fc_cli", ()) or ())}
         if self.args.eeprom:
             self.report["inputs"]["source_eeprom_sha256"] = hashlib.sha256(
                 self.args.eeprom.read_bytes()).hexdigest()
@@ -1111,8 +1123,9 @@ class InterceptMission:
                                   "cl_ringdrop", "cl_bytes",
                                   "cl_navstate", "cl_abort"))
 
-    def start_sitl(self):
-        self.stage = "sitl"
+    def fc_config_lines(self):
+        """The Betaflight CLI lines the SITL is provisioned with, in order: the simulator's
+        profile, then this flight's additions, then --fc-cli (the last line wins)."""
         config = list(SITL_CONFIG_BASE)
         if self.launcher is not None:
             config.append("set small_angle = 65")  # Mounted launcher tilt, simulation only.
@@ -1121,6 +1134,12 @@ class InterceptMission:
             latitude = geo.latitude + 20.0 / 111319.49
             config.append(f"waypoint insert 0 {latitude:.7f} {geo.longitude:.7f} "
                           f"{round((geo.altitude + 5) * 100)} 250 flyover 0 none")
+        config.extend(getattr(self.args, "fc_cli", ()) or ())
+        return config
+
+    def start_sitl(self):
+        self.stage = "sitl"
+        config = self.fc_config_lines()
         if self.args.eeprom:
             shutil.copy2(self.args.eeprom.resolve(), self.workdir / "eeprom.bin")
         control.provision(self.args.binary, self.workdir, config, log_name="provision")
@@ -1173,7 +1192,7 @@ class InterceptMission:
 
     def verify_rate_profile(self):
         actual = list(self.msp_request(112)[:9])  # MSP_PID: roll/pitch/yaw P,I,D.
-        expected = [37, 62, 22, 32, 57, 22, 10, 0, 0]
+        expected = expected_rate_pid(self.fc_config_lines())  # --fc-cli may have changed it
         if actual != expected:
             raise RuntimeError(f"SITL rate profile did not load: expected {expected}, got {actual}")
         self.report["flight_controller_rate_pid"] = {
@@ -1902,14 +1921,93 @@ class InterceptMission:
                           getattr(self.launcher, "held_rate_rms_dps", lambda: None)(), 3),
                       "sway_rate_rms_dps": finite(
                           getattr(self.launcher, "sway_rate_rms_dps", lambda: None)(), 3)}
+        image = self.tracker_image_deg()
+        if image is not None:
+            conditions.update(tracker_up_deg=image[0], tracker_left_deg=image[1])
+        conditions["hand_trigger"] = getattr(self, "hand_trigger", None)
+        return conditions
+
+    def los_age_s(self):
+        """Seconds since the tracker stamped its /fpv/target_los (None when it cannot be told)."""
+        los = getattr(self.ros_iface, "target_los", None) if self.ros_iface is not None else None
+        try:
+            stamp = los.header.stamp.sec + los.header.stamp.nanosec * 1e-9
+            return self.ros_iface.get_clock().now().nanoseconds / 1e9 - stamp
+        except (AttributeError, TypeError):
+            return None
+
+    def tracker_image_deg(self, max_age_s=TRACKER_LOS_MAX_AGE_S):
+        """Where the tracker has the balloon in the image, (up, left) in degrees; None without a
+        valid /fpv/target_los (its frame_id is "" once the balloon is lost) or one older than
+        `max_age_s` (a tracker whose thread has died leaves its last reading standing). Its
+        linear.y is the pitch (down positive) and linear.z the yaw (left positive)."""
         los = getattr(self.ros_iface, "target_los", None) if self.ros_iface is not None else None
         frame = getattr(getattr(los, "header", None), "frame_id", None)
-        if isinstance(frame, str) and frame:               # "" once the tracker has lost the balloon
-            angles = (finite(getattr(getattr(los, "twist", None), "linear", None), 3))
-            if angles is not None:
-                conditions.update(tracker_up_deg=-math.degrees(angles[1]),
-                                  tracker_left_deg=math.degrees(angles[2]))
-        return conditions
+        if not (isinstance(frame, str) and frame):
+            return None
+        age = self.los_age_s()
+        if max_age_s is not None and age is not None and not 0 <= age <= max_age_s:
+            return None
+        linear = getattr(getattr(los, "twist", None), "linear", None)
+        try:                          # a geometry_msgs Vector3 on a real run, a tuple in tests
+            pitch, yaw = ((linear[1], linear[2]) if isinstance(linear, (tuple, list))
+                          else (linear.y, linear.z))
+            image = (-math.degrees(pitch), math.degrees(yaw))
+        except (AttributeError, IndexError, TypeError):
+            return None
+        return image if all(math.isfinite(v) for v in image) else None
+
+    def hand_trigger_tolerance_deg(self):
+        """Hand-held: how far the balloon may be, in up or in left, from where the hand is asked
+        to keep it when the pilot fires; None when the launcher aims itself."""
+        hand = self.handheld()
+        return (None if hand is None else
+                HAND_TRIGGER_TOLERANCE_DEG + HAND_TRIGGER_TREMOR_SHARE * hand.tremor_dps)
+
+    def hand_offset_deg(self):
+        """Hand-held: how far the tracker's balloon is, in up or in left, from where the hand is
+        asked to keep it (deg); None without a valid tracker LOS."""
+        hand, image = self.handheld(), self.tracker_image_deg()
+        if hand is None or image is None:
+            return None
+        return max(abs(image[0] - hand.target_up_deg), abs(image[1] - hand.target_left_deg))
+
+    def wait_for_the_hand(self):
+        """Hand-held launcher, scripted trigger: the pilot fires when the balloon sits where they
+        hold it, not at any phase of the hand's wander. Waits, at most HAND_TRIGGER_WAIT_S, for
+        the tracker to have the balloon within the tolerance of the asked image position for
+        HAND_TRIGGER_DWELL_S. A hand too rough to settle there is launched from anyway, and the
+        launch record says so. Returns what happened, for that record."""
+        tolerance = self.hand_trigger_tolerance_deg()
+        began, since, lost_since = time.monotonic(), None, None
+        while time.monotonic() - began < HAND_TRIGGER_WAIT_S:
+            self.sample()                         # the supervision every other wait runs
+            if self.ros_iface.tracker_state != 2:
+                # The lock was good when this wait began (run_intercept's lock test): a balloon
+                # lost meanwhile is not the hand's doing, and must not be launched at blind.
+                lost_since = lost_since or time.monotonic()
+                if time.monotonic() - lost_since >= LOST_LOCK_GRACE_S:
+                    raise RuntimeError("vision lock lost while waiting for the hand to settle "
+                                       f"(tracker_state={self.ros_iface.tracker_state})")
+                since = None
+                time.sleep(0.05)
+                continue
+            lost_since = None
+            offset = self.hand_offset_deg()
+            if offset is not None and offset <= tolerance:
+                since = since if since is not None else time.monotonic()
+                if time.monotonic() - since >= HAND_TRIGGER_DWELL_S:
+                    break
+            else:
+                since = None
+            time.sleep(0.05)
+        self.hand_trigger = {"waited_s": time.monotonic() - began, "tolerance_deg": tolerance,
+                             "within_tolerance": since is not None
+                             and time.monotonic() - since >= HAND_TRIGGER_DWELL_S}
+        log(f"hand-held launch: the balloon "
+            f"{'settled within' if self.hand_trigger['within_tolerance'] else 'did not settle within'} "
+            f"{tolerance:.1f} deg of where it is held after {self.hand_trigger['waited_s']:.1f} s")
+        return self.hand_trigger
 
     def release_launcher_on_command(self, control_before_launch, start, result):
         hold = getattr(self.args, "launcher_release_delay", 0.0)
@@ -1973,6 +2071,15 @@ class InterceptMission:
             if self.ros_iface.tracker_state != 2:
                 raise RuntimeError(f"vision lock did not recover at handover "
                                    f"(tracker_state={self.ros_iface.tracker_state})")
+            if self.handheld() is not None:
+                # The pilot fires when the balloon sits still. The craft is still only held
+                # meanwhile: nothing is engaged, so the stage stays the tracking one - a
+                # supervision failure in the wait must not go down as an intercept attempt.
+                self.stage = "track"
+                try:
+                    self.wait_for_the_hand()
+                finally:
+                    self.stage = "mission"
         control_before_launch = self.ros_iface.control_sequence
         start = time.monotonic()
         result = {"took_off": False, "terminated_by_node": False}
@@ -2805,6 +2912,42 @@ class InterceptMission:
         return 0 if self.report.get("passed") else 1
 
 
+# Extra Betaflight CLI lines, provisioned after everything the mission writes itself (the last
+# line wins): the flight controller profile of one flight or a test condition, e.g. the real
+# vehicle's --fc-cli "feature -AIRMODE", a custom mixer, or --fc-cli "set blackbox_device =
+# VIRTUAL". Configuration commands only: "defaults" would erase the tuned simulation EEPROM the
+# mission clones, and anything that only prints is not a profile.
+FC_CLI_COMMANDS = ("feature", "set", "aux", "map", "mmix", "mixer")
+
+
+def normalize_fc_cli(values):
+    """--fc-cli (or the YAML config's `fc_cli`) as the CLI lines the SITL is provisioned with."""
+    lines = []
+    for value in (values,) if isinstance(values, str) else values:
+        line = " ".join(str(value).split())
+        if not line:
+            raise ValueError("--fc-cli lines must not be empty")
+        if line.split(" ", 1)[0].lower() not in FC_CLI_COMMANDS:
+            raise ValueError(f"--fc-cli accepts only {'/'.join(FC_CLI_COMMANDS)} lines, "
+                             f"not {line!r}")
+        lines.append(line)
+    return lines
+
+
+RATE_PID_LINE = re.compile(r"set ([pid])_(roll|pitch|yaw)\s*=\s*(\d+)$")   # with or without spaces
+
+
+def expected_rate_pid(lines):
+    """Roll/pitch/yaw P, I, D in MSP_PID order: the rate gains the `set` lines leave in force
+    (a later line of the profile wins), which --fc-cli may have changed from SITL_CONFIG_BASE."""
+    gains = {}
+    for line in lines:
+        match = RATE_PID_LINE.fullmatch(" ".join(line.split()))
+        if match:
+            gains[match[1], match[2]] = int(match[3])
+    return [gains[term, axis] for axis in ("roll", "pitch", "yaw") for term in "pid"]
+
+
 def load_yaml_config(path, parser):
     """Load and validate flat argparse destination names from YAML."""
     try:
@@ -2835,8 +2978,14 @@ def load_yaml_config(path, parser):
                 valid = type(value) is int
             elif action.type is float:
                 valid = type(value) in (int, float)
+            elif name == "fc_cli":
+                # a repeatable option: one line, or a list of them
+                valid = isinstance(value, str) or (
+                    isinstance(value, list) and all(isinstance(item, str) for item in value))
             else:
                 valid = isinstance(value, str)
+            if valid and name == "fc_cli" and isinstance(value, str):
+                value = [value]
             if not valid:
                 raise ValueError(f"invalid YAML value for {name}: {value!r}")
             if action.type is not None:
@@ -2921,7 +3070,8 @@ def parse_arguments(argv=None):
                              "side down). Default 19")
     parser.add_argument("--handheld-tremor", type=float, default=None, metavar="DEG_S",
                         help="hand-held launcher: rms angular rate of the hand's sway per axis (deg/s); "
-                             "0 = a steady hand. Default 3 (the real launches: 1.2-4.2)")
+                             "0 = a steady hand. Default 2 (the real launches measured 1.2-3.6 per "
+                             "axis over the 5 s before MISSION)")
     parser.add_argument("--handheld-seed", type=int, default=None,
                         help="hand-held launcher: seed of the hand's sway, to fly the same sway again "
                              "(the seed flown is in report.json). Default: a new one per flight")
@@ -2981,6 +3131,11 @@ def parse_arguments(argv=None):
     parser.add_argument("--hfov", type=float, default=SIM_HFOV_DEG)
     parser.add_argument("--img-w", type=int, default=SIM_IMAGE_PX[0])
     parser.add_argument("--img-h", type=int, default=SIM_IMAGE_PX[1])
+    parser.add_argument("--fc-cli", action="append", default=[], metavar="LINE",
+                        help="extra Betaflight CLI line provisioned after the mission's own SITL "
+                             "configuration (repeatable, the last line wins): feature, set, aux, "
+                             "map, mmix or mixer, e.g. --fc-cli \"feature -AIRMODE\". The lines "
+                             "land in the artifact directory's config.txt and report.json")
 
     config_probe, _ = parser.parse_known_args(argv)
     if config_probe.config is not None:
@@ -2989,6 +3144,10 @@ def parse_arguments(argv=None):
         except ValueError as exc:
             parser.error(str(exc))
     args = parser.parse_args(argv)
+    try:
+        args.fc_cli = normalize_fc_cli(args.fc_cli)
+    except ValueError as exc:
+        parser.error(str(exc))
     if args.binary is None:
         parser.error("--binary is required (CLI or YAML config)")
     try:

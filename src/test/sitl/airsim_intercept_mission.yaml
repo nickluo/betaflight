@@ -10,7 +10,7 @@ workdir: null
 
 # Set balloon_script to null or "" when using an external target.
 balloon_script: src/test/sitl/airsim_balloon_target.py
-balloon_x: 80.0
+balloon_x: 60.0
 balloon_y: 0.0
 balloon_z: -50.0
 balloon_motion: orbit

@@ -55,17 +55,27 @@ class HandHeldLaunch:
     The balloon is kept off the image centre (target_up_deg above it, target_left_deg to its
     left), the craft is rolled by roll_deg and the hand sways: tremor_dps is the rms angular
     rate of that sway per axis. The two hand-held launches of 2026-12-11 began 9.0 deg up and
-    3.5 deg left with the craft rolled 19 deg, and 7.3 up and 0.6 left unrolled; the gyro rms
-    while they were being aimed was 1.2-4.2 deg/s, with peaks of 6-16 deg/s.
+    3.5 deg left with the craft rolled 19 deg, and 7.3 up and 0.6 left unrolled; over the 5 s
+    before each MISSION the craft's gyro rms was 1.5-2.3 and 1.2-3.6 deg/s per axis. The hand
+    also wanders: at any one moment the balloon is within 2.1 deg up or down and 3.5 deg left or
+    right of where it is asked in 99 of 100 flights at 2 deg/s. A scripted launch waits for it to
+    settle (the mission's wait_for_the_hand); each real one was fired with it within half a
+    degree of its launch position over the 3 s before MISSION.
     """
 
-    # Sway bands: (lowest, highest) frequency in Hz and the share of the rate power in it. Most
-    # of the power is slow, as a hand's is: a degree or two of wander, not a buzz.
-    BANDS = ((.15, .4, .6), (.5, 1.2, .3), (2., 5., .1))
+    # Sway bands: (lowest, highest) frequency in Hz and the share of the rate power in it, sized
+    # on those two launches (/fpv/target_los of their bags, last 5 s before MISSION): the balloon
+    # moved in the image 0.8-1.6 deg rms, 0.2-0.3 deg of it fast, at 2-2.6 deg/s - a fine tremor
+    # near 1-2 Hz carrying most of the motion, on a slow wander of a degree or two. With these
+    # bands and 2 deg/s the launcher's own replay gives 0.8-1.0 deg rms (0.2-0.3 fast), 1.9-2.5
+    # deg/s and a gyro rms of 1.5-2.5 deg/s, inside the two launches' range on every count.
+    # (Until 2026-12-16 60% of the power was in 0.15-0.4 Hz: twice the real wander, and a slow
+    # offset that stayed over the whole hold, so a launch asked 7.3 deg up could be made at 3.)
+    BANDS = ((.08, .2, .15), (.7, 1.6, .6), (2.5, 6., .25))
     TARGET_UP_DEG = 9.0
     TARGET_LEFT_DEG = 3.5
     ROLL_DEG = 19.0
-    TREMOR_DPS = 3.0
+    TREMOR_DPS = 2.0
 
     def __init__(self, target_up_deg=None, target_left_deg=None, roll_deg=None, tremor_dps=None,
                  seed=None):
@@ -103,7 +113,9 @@ class HandHeldLaunch:
 
     def description(self):
         return {"target_up_deg": self.target_up_deg, "target_left_deg": self.target_left_deg,
-                "roll_deg": self.roll_deg, "tremor_dps": self.tremor_dps, "seed": self.seed}
+                "roll_deg": self.roll_deg, "tremor_dps": self.tremor_dps, "seed": self.seed,
+                # which hand this is: the analysis sizes what it allows a launch by these
+                "sway_bands": [tuple(band) for band in self.BANDS]}
 
 
 def image_position(yaw, pitch, roll, direction, aim_pitch_deg):
@@ -199,6 +211,8 @@ class AirsimLauncher:
     # craft settles onto the friction pad immediately on release without a 15 cm drop.
     SADDLE_OFFSET = .335
     SADDLE_HEIGHT = .55
+    # A hand-held launcher's sway rises from nothing over this many seconds of aiming.
+    SWAY_FADE_IN_S = 2.5
 
     def __init__(self, client, host, port, reference_camera="CineCameraActor_0", forward=8.0,
                  aim_pitch_deg=10.0, handheld=None):
@@ -232,7 +246,6 @@ class AirsimLauncher:
         self.roll = 0.0
         self.commanded = (0.0, 0.0, self.heading)     # (roll, pitch, yaw) last given to the simulator
         self.sway_clock = None
-        self.sway_origin = None
         self.previous_sway = None
         self.thread = None
         self.stop_event = threading.Event()
@@ -303,12 +316,17 @@ class AirsimLauncher:
         self.last_aim_time = now
         if self.sway_clock is None:
             self.sway_clock = now
-        sway = self.handheld.sway(now-self.sway_clock) if self.handheld is not None else (0, 0, 0)
-        if self.sway_origin is None:
-            # The hand's sway is a displacement from where it holds the launcher: it starts where
-            # the hand is, not with a one-frame jump from the level pose build() set.
-            self.sway_origin = sway
-        sway = tuple(s - o for s, o in zip(sway, self.sway_origin))
+        if self.handheld is None:
+            sway = (0, 0, 0)
+        else:
+            # The hand's sway about where it holds the launcher, from a standstill: it fades in
+            # over SWAY_FADE_IN_S, so the first command is neither a step nor a jump in rate. It
+            # is the sway itself, centred on where the hand holds - not its displacement from
+            # wherever the slow band happened to be at the first command, which sat as a random
+            # offset of up to its amplitude (2.2 deg at 2 deg/s) under the whole hold.
+            elapsed = now - self.sway_clock
+            fade = min(1.0, elapsed / self.SWAY_FADE_IN_S)
+            sway = tuple(fade * s for s in self.handheld.sway(elapsed))
         desired_roll = 0.0
         if self.handheld is None:
             desired_yaw, desired_pitch, _ = launcher_angles(self.position, target, self.aim_pitch_deg)

@@ -251,7 +251,7 @@ class HandHeldTest(unittest.TestCase):
         # --handheld-launcher from one left alone; None must still mean the defaults
         hand = HandHeldLaunch(None, None, None, None, None)
         self.assertEqual((hand.target_up_deg, hand.target_left_deg, hand.roll_deg, hand.tremor_dps),
-                         (9.0, 3.5, 19.0, 3.0))
+                         (9.0, 3.5, 19.0, 2.0))
         self.assertIsNotNone(hand.seed)
 
 
@@ -348,6 +348,24 @@ class HandHeldLauncherTest(unittest.TestCase):
         self.assertLessEqual(max(tilts), 65.0 + 1e-9)
         self.assertGreater(max(tilts), 63.0)          # it does reach the limit, not an idle test
         self.assertLess(min(tilts), 60.0)             # and the sway is not clipped away inside
+
+    @patch("airsim_launcher.time.monotonic", side_effect=itertools.count(1, .025))
+    def test_the_sway_is_centred_on_where_the_hand_holds(self, _clock):
+        # The hold's mean is the ask: the sway is the hand's motion, not its displacement from
+        # wherever the slow band stood at the first command (which used to sit as an offset of a
+        # degree or two under a whole hold, so a launch asked 7.3 deg up could be made at 3).
+        seed = next(s for s in range(1, 200) if abs(math.degrees(HandHeldLaunch(9, 3.5, 19, 3, seed=s).sway(0)[1])) > 1.5)
+        launcher, client, hand = self.make_held(seed=seed, tremor=3.0)
+        means, peak = [0.0, 0.0], 0.0
+        for _ in range(4800):                     # two minutes at 25 ms
+            launcher.aim_at((70.0, 9.62, -43.0))
+            roll, pitch = launcher.commanded[0] - launcher.roll, launcher.commanded[1] - launcher.pitch
+            means[0] += roll
+            means[1] += pitch
+            peak = max(peak, abs(pitch))
+        self.assertGreater(math.degrees(peak), 1.5)                  # the hand does sway ...
+        self.assertLess(abs(math.degrees(means[0] / 4800)), .2)      # ... about where it holds: roll
+        self.assertLess(abs(math.degrees(means[1] / 4800)), .2)      # ... and pitch (1.5 deg off when anchored)
 
     @patch("airsim_launcher.time.monotonic", side_effect=itertools.count(1, .025))
     def test_the_platform_actors_follow_the_held_pose(self, _clock):

@@ -1401,6 +1401,14 @@ class InterceptMission:
         target = self.gt(TARGET)["pos"]
         drone = self.gt()["pos"]
         bearing = (math.degrees(math.atan2(target[1] - drone[1], target[0] - drone[0])) + 180) % 360 - 180
+        # The heading the craft is teleported to. post_arm_yaw_check compares the FC's heading with
+        # THIS one: the balloon keeps moving during the gimbal calibration and the arming (5 m/s on
+        # the hover scenario's 20 m orbit is 1.3-1.6 deg/s from 74 m), and against the live bearing
+        # the 4-5 s old alignment reads 5.6-6.5 deg off - on both sides of the 6 deg threshold, at
+        # random. Past it, the stick correction chases a moving bearing from the ground, where the
+        # craft cannot yaw: 45 s later "post-arm yaw correction failed", then the RTH of a craft
+        # that never took off cannot engage (2 of 4 and 1 of 4 hover flights, 2026-12-16).
+        self.ground_bearing = bearing
         elevation = math.degrees(math.atan2(-(target[2] - drone[2]),
                                             math.hypot(target[0] - drone[0], target[1] - drone[1])))
         log(f"aligning ground yaw to balloon bearing {bearing:.1f} deg "
@@ -1464,7 +1472,8 @@ class InterceptMission:
         bearing = (math.degrees(math.atan2(target[1] - drone[1], target[0] - drone[0]))
                    + 180) % 360 - 180
         if hand is None:
-            wanted, which = bearing, "bearing"
+            # the bearing the craft was aligned to (align_ground_yaw), not the balloon's live one
+            wanted, which = getattr(self, "ground_bearing", bearing), "bearing at alignment"
         else:
             wanted, which = math.degrees(self.launcher.yaw), "held heading"   # no sway
         tolerance = 3.0 if hand is None else max(3.0, hand.tremor_dps)
@@ -1483,10 +1492,27 @@ class InterceptMission:
             if abs(error) < tolerance:
                 self.rc.set(yaw=1500, throttle=1000)
                 time.sleep(0.5)
-                log(f"post-arm yaw corrected to {imu_yaw:.1f}")
-                return
+                # ...and once more with the stick centred: the loop decides on a 0.28 s boxcar
+                # mean, and a craft that does yaw can still be swinging through the tolerance.
+                settled = self.mean_imu_yaw()
+                settled_error = (None if settled is None
+                                 else (wanted - settled + 180) % 360 - 180)
+                log(f"post-arm yaw corrected to {imu_yaw:.1f}"
+                    + ("" if settled is None else f", {settled:.1f} after the stick was centred"))
+                if settled_error is None or abs(settled_error) < tolerance:
+                    return
+                error = settled_error
             deflection = max(-90.0, min(90.0, error * 4.0))
-            self.rc.set(yaw=int(round(1500 - deflection)), throttle=1120)
+            # A positive error turns the nose clockwise (heading +): the yaw stick goes the
+            # same way as in the hover's facing loop - 1500 + demand. Until 2026-12-17 this
+            # pushed 1500 - deflection, away from the wanted heading: the error could only grow.
+            # In the simulator this correction has never turned the craft (6 of 6 recorded
+            # attempts, 0.000 deg): at 1120 us the motors are below the 15 % airmode threshold
+            # and the yaw loop has no torque against the ground friction. It is kept for the
+            # real vehicle, where the FC's own mixer answers the stick; the throttle stays at
+            # 1120 - 1193 us or more latches the firmware's "throttle raised" and changes what
+            # the one-key RTH does afterwards.
+            self.rc.set(yaw=int(round(1500 + deflection)), throttle=1120)
             time.sleep(0.05)
         self.rc.set(yaw=1500, throttle=1000)
         raise RuntimeError(f"post-arm yaw correction failed at imu {imu_yaw:.1f} "
@@ -2064,6 +2090,16 @@ class InterceptMission:
         if trigger_mission:
             # The scripted pilot may wait before pressing AUX4. Once the bridge
             # emits MISSION, both sources must supervise immediately.
+            # HOW LONG THIS TAKES IS PART OF THE HAND-HELD GEOMETRY: nothing pins the balloon's
+            # orbit phase at the trigger there, so the phase is whatever the start-up timing
+            # gives - every second spent before the trigger is 28.6 deg of a 0.5 rad/s orbit -
+            # and the hit rate of a hand-held launch depends on that phase (2026-12-17: 22 of 23
+            # at -13..+3 deg, 4 of 10 at +19..+29 deg with the same control values). A lock
+            # that has to hold for a second was tried here (the tracker drops a 16x20 px balloon
+            # at 92 m and re-initializes on it; 2 of 34 hover handovers triggered on one good
+            # sample inside such a flap and were dismissed at once): it moved the phase by 27 deg
+            # and the hit rate with it, so it is not in place. The hover handover pins its phase
+            # (--handover-phase) and is not exposed.
             deadline = time.monotonic() + 10
             while time.monotonic() < deadline and self.ros_iface.tracker_state != 2:
                 self.sample()
@@ -2379,10 +2415,38 @@ class InterceptMission:
         dial = self.rc_channel("mode6")
         return (dial or 0) >= RC_DIAL_RTH_US and set(state["modes"]) == {0, 1, 3}
 
+    def on_the_ground(self):
+        """Armed for a mission it never flew: nothing holds it on a launcher, no takeoff has been
+        seen (airborne_timestamp is unset) and the craft is within half a metre of the launch
+        origin's height. A failure after the arming and before the takeoff - the post-arm yaw
+        check, a lock lost in the hover - leaves such a craft, and then there is nothing to
+        return. The one-key RTH of 2026-12-16 asked the firmware for a rescue anyway and
+        reported "GPS Rescue controller did not engage" as an RTH FAIL (2 of 4 hover flights
+        that had already been aborted) although the cleanup disarms the craft where it stands.
+
+        Decided by the height alone, never by craft_airborne(): that answers "safe to disarm"
+        (armed and above 2.5 m), and a craft that did leave the ground and sits lower - an RC
+        takeoff that stopped at 2 m - still gets its return requested as before (the firmware
+        flies the rescue once the throttle has passed 15 % since the arming). A craft the pilot
+        flew and landed without a MISSION (interactive) is on the ground too: nothing to
+        return, and the message says so by its height."""
+        if self.launcher is not None or self.airborne_timestamp is not None or self.origin is None:
+            return False
+        try:
+            height = self.origin[2] - self.gt()["pos"][2]
+        except Exception:            # noqa: BLE001 - an unreadable state is no verdict: return as before
+            return False
+        return height < 0.5
+
     def return_home(self, dial_engaged=False):
         """One-key RTH. dial_engaged: the pilot's own mode dial already selected
         GPS Rescue (interactive); otherwise the script drives its RC stream."""
         self.stage = "rth"
+        if self.on_the_ground():
+            log("nothing to return: the craft is on the ground; the cleanup disarms it")
+            self.stop_live_mission()
+            self.report["phases"]["rth"] = {"outcome": "not-launched-home", "reason": "on the ground"}
+            return
         if self.launcher is not None and not self.launcher.released and self.launcher.pivot is not None:
             if self.rc is not None:
                 self.rc.set(arm=joystick.RC_MIN_US, throttle=1000)
@@ -2636,6 +2700,10 @@ class InterceptMission:
         if self.launcher is not None and not self.launcher.released and self.launcher.pivot is not None:
             log("RTH skipped: launcher never released (nothing airborne)")
             self.report["phases"]["rth"] = {"outcome": "not-launched-home"}
+            return
+        if self.on_the_ground():
+            log("RTH skipped: the craft is on the ground - disarm via the AUX3 switch when done")
+            self.report["phases"]["rth"] = {"outcome": "not-launched-home", "reason": "on the ground"}
             return
         log("pilot one-key RTH: dial detent 6 (GPS Rescue engaged by the FC)")
         self.return_home(dial_engaged=True)

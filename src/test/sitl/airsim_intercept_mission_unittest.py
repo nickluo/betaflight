@@ -2825,6 +2825,206 @@ class HandHeldLaunchMissionTest(unittest.TestCase):
             test.post_arm_yaw_check()
         test.rc.set.assert_called()
 
+    def aligned_mission(self, aligned_deg, imu_deg=None):
+        """A --no-launcher mission whose craft sits at the origin with the balloon `aligned_deg`
+        clockwise from north, 70 m away and 45 m up, on which align_ground_yaw has run: the craft
+        teleported to that heading, the estimator (reading `imu_deg`; the same by default)
+        converged onto it. Returns (mission, placer of the balloon at a new bearing)."""
+        test = self.make_mission()
+        test.launcher = None
+        test.rc = Mock()
+        test.client = Mock()
+        test.client.simGetVehiclePose.return_value = airsim.Pose(airsim.Vector3r(0, 0, 0))
+        balloon = {"pos": None}
+
+        def place(bearing_deg):
+            a = math.radians(bearing_deg)
+            balloon["pos"] = (70.0 * math.cos(a), 70.0 * math.sin(a), -45.0)
+
+        def truth(name=mission.VEHICLE):
+            if name == mission.TARGET:
+                return {"pos": balloon["pos"]}
+            return {"pos": (0.0, 0.0, 0.0), "rpy": (0.0, 0.0, aligned_deg)}
+
+        test.gt = Mock(side_effect=truth)
+        test.imu_yaw_math = Mock(return_value=aligned_deg if imu_deg is None else imu_deg)
+        place(aligned_deg)
+        test.align_ground_yaw()
+        # the heading the craft was teleported to is the one the post-arm check compares with
+        q = test.client.simSetVehiclePose.call_args.args[0].orientation
+        teleported = math.degrees(math.atan2(2 * (q.w_val * q.z_val + q.x_val * q.y_val),
+                                             1 - 2 * (q.y_val ** 2 + q.z_val ** 2)))
+        self.assertAlmostEqual(teleported, aligned_deg)
+        return test, place
+
+    @patch.object(mission.time, "sleep")
+    @patch.object(mission.time, "monotonic", side_effect=itertools.count(1))
+    def test_post_arm_yaw_check_judges_the_estimator_against_the_heading_it_was_aligned_to(
+            self, _clock, _sleep):
+        """The balloon keeps orbiting between the ground alignment and the arming (5 m/s on a
+        20 m orbit: 4.6-6.8 deg in 4-6 s; 12 flights of 2026-12-16). Against the balloon's LIVE
+        bearing an estimator converged onto the teleport read 6+ deg off, the ground correction
+        chased the moving bearing for 45 s, failed, and the flight aborted (6 of 12). The check
+        is about the estimator: its reference is the heading the craft was teleported to."""
+        test, place = self.aligned_mission(12.5)
+        place(12.5 + 8.0)                        # the balloon moved on; the craft did not
+        with patch.object(mission, "log") as log:
+            test.post_arm_yaw_check()            # HEAD: "post-arm yaw correction failed"
+        test.rc.set.assert_not_called()
+        self.assertEqual(log.call_args.args[0],
+                         "post-arm yaw ok (imu 12.5 vs bearing at alignment 12.5)")
+
+    @patch.object(mission.time, "sleep")
+    @patch.object(mission.time, "monotonic", side_effect=itertools.count(1))
+    def test_post_arm_yaw_check_still_catches_an_estimator_that_missed_the_teleport(
+            self, _clock, _sleep):
+        """The frozen reference is no free pass: an estimator 7 deg off the teleport heading (inside
+        the 8 deg align_ground_yaw lets through) is still corrected, and with a craft that cannot
+        yaw on the ground the flight still fails on it."""
+        test, place = self.aligned_mission(12.5, imu_deg=19.5)
+        with self.assertRaisesRegex(RuntimeError, "post-arm yaw correction failed at imu 19.5"):
+            test.post_arm_yaw_check()
+        test.rc.set.assert_called()
+
+    @patch.object(mission.time, "sleep")
+    @patch.object(mission.time, "monotonic", side_effect=itertools.count(1))
+    def test_post_arm_yaw_check_of_a_self_aiming_launcher_keeps_the_live_bearing(
+            self, _clock, _sleep):
+        """A launcher that aims itself never goes through the teleport: nothing is frozen for it
+        and the estimator is still judged against the balloon's live bearing (it follows it)."""
+        test = self.make_mission()
+        test.launcher = SimpleNamespace(handheld=None, yaw=math.radians(12.5), pitch=0.0)
+        test.gt = Mock(side_effect=lambda name=None: {
+            "pos": (70.0, 0.0, -45.0) if name == mission.TARGET else (0.0, 0.0, 0.0)})
+        test.rc = Mock()
+        test.imu_yaw_math = Mock(return_value=12.5)   # on the launcher's heading; the balloon at 0
+        with self.assertRaisesRegex(RuntimeError, "post-arm yaw correction failed at imu 12.5 "
+                                                   r"\(wanted 0.0\)"):
+            test.post_arm_yaw_check()
+        test.rc.set.assert_called()
+
+    @patch.object(mission.time, "sleep")
+    @patch.object(mission.time, "monotonic", side_effect=itertools.count(1))
+    def test_post_arm_yaw_correction_pushes_the_stick_towards_the_wanted_heading(self, _clock, _sleep):
+        """A positive error (the wanted heading clockwise of the estimator's) is a stick to the
+        right, 1500 + deflection, as in the hover's facing loop and airsim_control_test's
+        direction check (yaw 1600 turns the heading +). Until 2026-12-17 the stick went the
+        other way: the correction could only drive the error up."""
+        test, _ = self.aligned_mission(12.5, imu_deg=19.5)       # error -7 deg: turn counter-clockwise
+        with self.assertRaisesRegex(RuntimeError, "post-arm yaw correction failed"):
+            test.post_arm_yaw_check()
+        sticks = [c.kwargs["yaw"] for c in test.rc.set.call_args_list if "yaw" in c.kwargs]
+        self.assertEqual(sticks[0], 1472)                        # 1500 + 4 * (12.5 - 19.5)
+        self.assertTrue(all(s == 1472 for s in sticks[:-1]) and sticks[-1] == 1500)
+        test, _ = self.aligned_mission(12.5, imu_deg=5.5)        # error +7 deg: turn clockwise
+        with self.assertRaisesRegex(RuntimeError, "post-arm yaw correction failed"):
+            test.post_arm_yaw_check()
+        sticks = [c.kwargs["yaw"] for c in test.rc.set.call_args_list if "yaw" in c.kwargs]
+        self.assertEqual(sticks[0], 1528)
+
+    @patch.object(mission.time, "sleep")
+    @patch.object(mission.time, "monotonic", side_effect=itertools.count(1))
+    def test_post_arm_yaw_correction_is_read_again_once_the_stick_is_centred(self, _clock, _sleep):
+        """The loop decides on a 0.28 s boxcar mean. A craft that does yaw (the real vehicle: the
+        simulator's never turned, 0 of 6) can be swinging through the tolerance: the heading is
+        read once more with the stick centred, and a craft that swung out keeps being pushed.
+        Without that second reading this craft would have been logged 'corrected' at 11.0 deg and
+        left at 16."""
+        test, _ = self.aligned_mission(12.5)
+        # the heading per read: the check's own first one, then the loop's (19.5 -> in -> out -> in -> settled)
+        test.mean_imu_yaw = Mock(side_effect=[19.5, 11.0, 16.0, 13.0, 12.0])
+        with patch.object(mission, "log") as log:
+            test.post_arm_yaw_check()
+        self.assertEqual(log.call_args.args[0], "post-arm yaw corrected to 13.0, 12.0 after the stick was centred")
+        self.assertEqual([(c.kwargs["yaw"], c.kwargs["throttle"]) for c in test.rc.set.call_args_list],
+                         [(1500, 1000), (1486, 1120), (1500, 1000)])   # centred; -3.5 deg: left; centred
+        # the IMU stream dropping during that second reading is no verdict either: it ends there
+        test, _ = self.aligned_mission(12.5)
+        test.mean_imu_yaw = Mock(side_effect=[19.5, 11.0, None])
+        with patch.object(mission, "log"):
+            test.post_arm_yaw_check()
+        self.assertEqual(test.rc.set.call_args.kwargs, {"yaw": 1500, "throttle": 1000})
+
+    def grounded_mission(self, airborne_timestamp=None, height=0.0, unreadable=False):
+        """A --no-launcher mission that was armed at the origin and never took off (or, with
+        airborne_timestamp, one that has). The simulator reports the craft `height` metres above
+        the origin; with `unreadable` it cannot be read at all."""
+        test = self.make_mission()
+        test.launcher = None
+        test.armed_once = True
+        test.origin = (0.0, 0.0, 0.0)
+        test.airborne_timestamp = airborne_timestamp
+        test.rc = Mock()
+        test.craft_airborne = Mock()                      # must not be asked (see the launcher test)
+        if unreadable:
+            test.gt = Mock(side_effect=RuntimeError("state unreadable"))
+        else:
+            test.gt = Mock(return_value={"pos": (0.0, 0.0, -height)})
+        test.stop_live_mission = Mock()
+        return test
+
+    def test_return_home_of_a_craft_on_the_ground_does_not_ask_for_a_rescue(self):
+        """Armed, then aborted before the takeoff (the post-arm yaw check of 2026-12-16): the craft
+        is on the ground. The one-key RTH used to ask the firmware for a GPS Rescue that does not
+        engage for a craft that was never throttled up, and report RTH FAIL 20 s later; the
+        cleanup disarms the craft."""
+        test = self.grounded_mission()
+        with patch.object(mission, "log") as log:
+            test.return_home()
+        self.assertEqual(test.report["phases"]["rth"], {"outcome": "not-launched-home",
+                                                        "reason": "on the ground"})
+        test.rc.set.assert_not_called()                          # no RTH dial, no stick
+        test.craft_airborne.assert_not_called()                  # decided by the height alone
+        test.stop_live_mission.assert_called_once()
+        self.assertEqual(test.stage, "rth")
+        self.assertIn("on the ground", log.call_args.args[0])
+        # the pilot's dial detent 6 (interactive) is not a return either, and says how to disarm
+        test.report["phases"].pop("rth")
+        with patch.object(mission, "log") as log:
+            test.interactive_return_home()
+        self.assertEqual(test.report["phases"]["rth"]["outcome"], "not-launched-home")
+        self.assertIn("AUX3", log.call_args.args[0])
+
+    @patch.object(mission.time, "sleep")
+    def test_return_home_still_flies_a_craft_that_left_the_ground(self, _sleep):
+        """Not a free pass for anything low: decided by the height alone. Once a takeoff has been
+        seen the return is requested and supervised as before; a craft that is off the ground
+        without the bookkeeping (an RC takeoff that stopped at 2 m - craft_airborne() would call
+        it safe to disarm) returns too; so does one the simulator cannot describe."""
+        flown = (dict(airborne_timestamp=123.0),                       # has flown, back on the ground
+                 dict(airborne_timestamp=123.0, height=0.0),
+                 dict(height=0.5),                                     # just off the ground
+                 dict(height=2.0),                                     # below craft_airborne's 2.5 m
+                 dict(height=5.0),                                     # flying
+                 dict(unreadable=True))                                # no verdict from the simulator
+        for case in flown:
+            with self.subTest(case=case):
+                test = self.grounded_mission(**case)
+                test.wait = Mock(return_value={"modes": [0, 1, 3, 58]})   # the rescue engaged
+                test.supervise_rth_return = Mock(return_value="returned")
+                with patch.object(mission, "log"):
+                    test.return_home()
+                test.supervise_rth_return.assert_called_once()
+                self.assertIs(test.rc.set.call_args.kwargs["mode6"], mission.joystick.MODE6_VALUES_US[5])
+        test = self.grounded_mission(height=0.49)
+        test.supervise_rth_return = Mock()
+        with patch.object(mission, "log"):
+            test.return_home()
+        test.supervise_rth_return.assert_not_called()
+        self.assertEqual(test.report["phases"]["rth"]["outcome"], "not-launched-home")
+
+    def test_a_craft_on_a_launcher_keeps_its_own_not_launched_rule(self):
+        """A launcher that has not released is the launcher's rule (it disarms the craft), not the
+        on-the-ground rule; that rule reads the simulator's height, and must not be asked for a
+        held craft (a dead simulator script once made a disarm decision: craft_airborne, 2026-12-04)."""
+        test = self.grounded_mission()
+        test.launcher = SimpleNamespace(released=False, pivot=(0.0, 0.0, 0.0))
+        test.gt = Mock(side_effect=AssertionError("the launcher rule must not read the simulator state"))
+        with patch.object(mission, "log"):
+            test.return_home()
+        test.rc.set.assert_called_once_with(arm=mission.joystick.RC_MIN_US, throttle=1000)
+        self.assertEqual(test.report["phases"]["rth"], {"outcome": "not-launched-home"})
+
     def lock_test(self, launcher, camera_error):
         test = self.make_mission()
         test.args = SimpleNamespace(balloon_motion="hover")

@@ -1306,6 +1306,69 @@ class InterceptMissionTest(unittest.TestCase):
                 source, out / "b2.yaml", SimpleNamespace(pitch_aim=55.0, img_w=1280, img_h=720, hfov=90.0))
             self.assertEqual(args, [f"parameters:={out / 'b2.yaml'}", "pitch_aim:=55.0"])
 
+    def test_the_yaml_config_takes_no_return_as_a_boolean_only(self):
+        # a store_true option in the YAML config: a bool, never the string "false" (which is true
+        # to Python) - the return would be skipped on a file that says false
+        parser = argparse.ArgumentParser()
+        parser.add_argument("--no-return", action="store_true")
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "mission.yaml"
+            for text, wanted in (("no_return: true\n", True), ("no_return: false\n", False)):
+                path.write_text(text)
+                parser.set_defaults(**mission.load_yaml_config(path, parser))
+                self.assertIs(parser.parse_args([]).no_return, wanted)
+            for refused in ('no_return: "false"\n', "no_return: 1\n"):
+                path.write_text(refused)
+                with self.assertRaisesRegex(ValueError, "invalid YAML value for no_return"):
+                    mission.load_yaml_config(path, parser)
+
+    def test_the_tracker_confidence_threshold_is_passed_only_when_asked(self):
+        # --tracker-conf (the remedy for a detector that keeps losing the balloon at the launch,
+        # 2026-12-18): the tracker's launch arguments, and nothing else, change
+        self.assertEqual(mission.tracker_launch_args(), ["show_video:=True", "publish_prediction:=False"])
+        self.assertEqual(mission.tracker_launch_args(0.25),
+                         ["show_video:=True", "publish_prediction:=False", "yolo_conf_threshold:=0.25"])
+        # launch_ros reads the argument with yaml.safe_load: no exponent form ("1e-05" would be a
+        # string, and the tracker would die on a parameter of the wrong type)
+        self.assertEqual(mission.tracker_launch_args(0.0001)[-1], "yolo_conf_threshold:=0.0001")
+        self.assertEqual(mission.tracker_launch_args(0.1)[-1], "yolo_conf_threshold:=0.1")
+        for value in (0.0001, 0.1, 0.25, 0.5, 0.9999):
+            self.assertIsInstance(yaml.safe_load(mission.tracker_launch_args(value)[-1].split(":=")[1]), float)
+        # and it reaches the tracker's launch: the launch arguments of the process that is started
+        with tempfile.TemporaryDirectory() as directory, patch.object(mission, "ManagedProcess") as process, \
+                patch.object(mission, "log"):
+            test = self.make_mission()
+            test.workdir = Path(directory)
+            test.args = SimpleNamespace(tracker_conf=0.25)
+            test.ros_launch_argv = Mock(return_value=["ros2", "launch", "airsim_tracker", "launch.py"])
+            test.wait_for_ros_topic = Mock()
+            test.processes = []
+            test.start_tracker()
+            self.assertEqual(process.call_args.args[0], "airsim_tracker")
+            self.assertEqual(test.ros_launch_argv.call_args.args[2][-1], "yolo_conf_threshold:=0.25")
+            self.assertEqual(test.ros_launch_argv.call_args.args[:2], ("airsim_tracker", "launch.py"))
+            process.return_value.start.assert_called_once_with()
+            self.assertEqual(test.processes, [process.return_value])
+            test.wait_for_ros_topic.assert_called_once_with("/fpv/target_bbox", 30)
+            # not asked: the two arguments every flight had before 2026-12-18
+            process.reset_mock()
+            test.ros_launch_argv.reset_mock()
+            test.args = SimpleNamespace(tracker_conf=None)
+            test.start_tracker()
+            self.assertEqual(test.ros_launch_argv.call_args.args[2],
+                             ["show_video:=True", "publish_prediction:=False"])
+        here = Path(mission.__file__).resolve()
+        base = ["--binary", str(here), "--eeprom", str(here)]          # only parsed, nothing is run
+        args = mission.parse_arguments([*base, "--tracker-conf", "0.25"])
+        self.assertEqual(args.tracker_conf, 0.25)
+        self.assertIsNone(mission.parse_arguments([*base]).tracker_conf)
+        for refused in ("0", "1", "1.5", "-0.1", "nan", "0.00001"):
+            with self.subTest(refused=refused), contextlib.redirect_stderr(io.StringIO()), \
+                    self.assertRaises(SystemExit) as error:
+                mission.parse_arguments([*base, "--tracker-conf", refused])
+            self.assertEqual(error.exception.code, 2)
+        self.assertEqual(mission.parse_arguments([*base, "--tracker-conf", "0.0001"]).tracker_conf, 0.0001)
+
     def test_safety_envelope_uses_the_profile_tilt_cap(self):
         """envelope_exceeded's attitude bound follows physics.max_tilt_deg of the profile start_ros
         loaded (it used to follow the removed --max-tilt option): 4 deg of margin over it, never
@@ -1342,6 +1405,29 @@ class InterceptMissionTest(unittest.TestCase):
             with self.subTest(refused=refused), self.assertRaisesRegex(RuntimeError, message):
                 mission.apply_param_overrides({"leso": {"wo": 8.0}, "imu_bias": [0.0, 0.0, 0.0]}, refused)
 
+    def airborne_after_engagement(self, speeds, modes_after_disarm=()):
+        """A craft still in the air, armed, after its engagement (--no-return): the speeds `speeds`
+        (one per poll of the wait, the last repeats), still armed when the wait ends, and the mode
+        lists `modes_after_disarm` (one per poll of the disarm's confirmation). Returns (mission, clock)."""
+        test = self.make_mission()
+        test.launcher = SimpleNamespace(released=True, pivot=(0.0, 0.0, 0.0))
+        test.origin = (0.0, 0.0, 0.0)
+        test.rc = Mock()
+        readings = itertools.chain(speeds, itertools.repeat(speeds[-1]))
+        test.sample = Mock(side_effect=lambda: {"modes": [0], "vel": (next(readings), 0.0, 0.0),
+                                                 "pos": (0.0, 0.0, -30.0)})
+        test.modes = Mock(side_effect=[([0], 0), *[(list(m), 0) for m in modes_after_disarm]])
+        test.stop_live_mission = Mock()
+        clock = SimpleNamespace(t=1000.0)
+        clock.monotonic = lambda: clock.t
+        clock.sleep = lambda s: setattr(clock, "t", clock.t + s)
+        return test, clock
+
+    def end_without_return(self, test, clock):
+        with patch.object(mission.time, "monotonic", clock.monotonic), \
+                patch.object(mission.time, "sleep", clock.sleep), patch.object(mission, "log"):
+            return test.end_without_return()
+
     def test_success_requires_hit_return_and_no_error(self):
         passed = {"intercept": {"outcome": "hit"}, "rth": {"outcome": "returned"}}
         self.assertTrue(mission.mission_passed(passed, None))
@@ -1351,6 +1437,113 @@ class InterceptMissionTest(unittest.TestCase):
             {"intercept": {"outcome": "lost"}, "rth": {"outcome": "returned"}}, None))
         self.assertFalse(mission.mission_passed(
             {"intercept": {"outcome": "hit"}, "rth": {"outcome": "failed"}}, None))
+
+    def test_a_flight_that_skips_the_return_is_judged_on_its_intercept(self):
+        # --no-return (2026-12-18): the return is recorded as skipped and is not a verdict
+        skipped = {"intercept": {"outcome": "hit"}, "rth": {"outcome": "skipped"}}
+        self.assertTrue(mission.mission_passed(skipped, None))
+        self.assertFalse(mission.mission_passed(skipped, RuntimeError("cleanup failed")))
+        self.assertFalse(mission.mission_passed(
+            {"intercept": {"outcome": "opening_range"}, "rth": {"outcome": "skipped"}}, None))
+
+    def test_without_a_return_the_craft_is_left_to_come_down_then_disarmed(self):
+        # falling, then still for a second: the throttle went low with MISSION off, the disarm
+        # followed through the RC stream and was confirmed, the return is recorded as skipped
+        test, clock = self.airborne_after_engagement([6.0, 5.0, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1],
+                                                     modes_after_disarm=([0], []))
+        self.end_without_return(test, clock)
+        test.stop_live_mission.assert_called_once_with()
+        self.assertEqual(test.rc.set.call_args_list, [
+            call(roll=1500, pitch=1500, yaw=1500, throttle=1000, trigger=1000),
+            call(arm=1000, throttle=1000, yaw=1500, trigger=1000, switch3=1000)])
+        test.rc.set_mode.assert_called_once_with("ACRO")
+        # (two polls moving, then a second at rest: 1.2 s)
+        self.assertEqual(test.report["phases"]["rth"], {"outcome": "skipped", "reason": "--no-return", "down_s": 1.2})
+        # never still, but the bridge's stop had already disarmed it: disarmed is down (only a
+        # craft still armed at the timeout is a failed return, see above), and the wait is bounded
+        test, clock = self.airborne_after_engagement([3.0], modes_after_disarm=([], ))
+        test.modes = Mock(return_value=([], 0))
+        self.end_without_return(test, clock)
+        self.assertEqual(test.report["phases"]["rth"]["down_s"], round(mission.NO_RETURN_WAIT_S, 1))
+        self.assertEqual(mission.NO_RETURN_WAIT_S, 20.0)
+        # still, moving again, still once more: only the second spell counts, and it must last
+        # the whole second (6 polls still, 1 moving, 4 still = 1.1 s: not yet; then still)
+        test, clock = self.airborne_after_engagement([0.1] * 6 + [1.0] + [0.1] * 200, modes_after_disarm=([0], []))
+        self.end_without_return(test, clock)
+        self.assertAlmostEqual(test.report["phases"]["rth"]["down_s"], 1.7)
+        # a craft that ends high gets height / 4 m/s + 10 s to come down, the 20 s floor otherwise
+        test, clock = self.airborne_after_engagement([6.0] * 200, modes_after_disarm=([], ))
+        test.gt = Mock(return_value={"pos": (0.0, 0.0, -85.0)})
+        with self.assertRaisesRegex(RuntimeError, "had not come down within 31 s"):
+            self.end_without_return(test, clock)
+        self.assertEqual(test.report["phases"]["rth"], {"outcome": "failed", "reason": "--no-return",
+                                                        "down_s": 31.3})        # 85 m / 4 m/s + 10 s, to the poll
+        self.assertEqual(test.rc.set.call_args_list[-1], call(arm=1000, throttle=1000, yaw=1500,
+                                                               trigger=1000, switch3=1000))   # disarmed anyway
+        # the simulator's state is watched for divergence while it comes down, as the return does
+        test, clock = self.airborne_after_engagement([6.0] * 200, modes_after_disarm=([], ))
+        test.check_not_diverged = Mock(side_effect=RuntimeError("simulator physics diverged"))
+        with self.assertRaisesRegex(RuntimeError, "simulator physics diverged"):
+            self.end_without_return(test, clock)
+        # the bridge's collision stop disarmed it during the wait: nothing to send
+        test, clock = self.airborne_after_engagement([8.0], modes_after_disarm=())
+        test.modes = Mock(return_value=([], 0))
+        self.end_without_return(test, clock)
+        self.assertEqual(test.rc.set.call_args_list, [
+            call(roll=1500, pitch=1500, yaw=1500, throttle=1000, trigger=1000)])
+        self.assertEqual(test.report["phases"]["rth"]["outcome"], "skipped")
+        # a disarm the FC does not confirm is an error, not a craft left armed
+        test, clock = self.airborne_after_engagement([0.1] * 11, modes_after_disarm=([0],) * 200)
+        with self.assertRaisesRegex(RuntimeError, "FC did not confirm the --no-return disarm"):
+            self.end_without_return(test, clock)
+
+    def test_without_a_return_a_craft_with_nothing_to_return_ends_as_before(self):
+        on_ground = self.make_mission()
+        on_ground.launcher = None                     # armed at the origin, never took off
+        on_ground.armed_once = True
+        on_ground.origin = (0.0, 0.0, 0.0)
+        on_ground.gt = Mock(return_value={"pos": (0.0, 0.0, -0.2)})
+        on_ground.rc = Mock()
+        on_ground.report["phases"] = {}
+        with patch.object(mission, "log"):
+            on_ground.end_without_return()
+        self.assertEqual(on_ground.report["phases"]["rth"], {"outcome": "not-launched-home", "reason": "on the ground"})
+        on_ground.rc.set.assert_not_called()
+        held = self.make_mission()
+        held.launcher = SimpleNamespace(released=False, pivot=(0.0, 0.0, 0.0), handheld=None)
+        held.rc = Mock()
+        held.report["phases"] = {}
+        with patch.object(mission, "log"):
+            held.end_without_return()
+        self.assertEqual(held.report["phases"]["rth"], {"outcome": "not-launched-home"})
+        held.rc.set.assert_called_once_with(arm=1000, throttle=1000)
+
+    def test_the_return_is_skipped_only_when_asked(self):
+        class AfterTheReturn(BaseException):      # run() reports exceptions of the return as RTH FAIL
+            pass
+
+        def ends(**options):
+            test = self.make_mission()
+            test.args = SimpleNamespace(interactive=False, aim_only=False, **options)
+            test.armed_once, test.hard_collision, test.balloon = True, False, None
+            test.preflight = Mock()
+            test.start_sitl = Mock()
+            test.start_ros = Mock()
+            test.align_ground_yaw = Mock()
+            test.calibrate_gimbal_aim = Mock()
+            test.arm_fc = Mock()
+            test.post_arm_yaw_check = Mock()
+            test.start_tracking = Mock()
+            test.run_intercept = Mock(return_value={})
+            test.teardown = Mock()
+            for name in ("return_home", "end_without_return"):
+                setattr(test, name, Mock(side_effect=AfterTheReturn(name)))
+            with self.assertRaises(AfterTheReturn) as error:
+                test.run()
+            return error.exception.args[0], test
+        self.assertEqual(ends(no_return=True)[0], "end_without_return")
+        self.assertEqual(ends(no_return=False)[0], "return_home")
+        self.assertEqual(ends()[0], "return_home")          # the option not heard of: the return
 
     @patch.object(mission.time, "sleep")
     def test_rc_trigger_waits_for_bridge_ack_and_resets_channel(self, sleep):
@@ -3258,8 +3451,66 @@ class HandHeldLaunchMissionTest(unittest.TestCase):
         test.ros_iface = None
         self.assertIsNone(test.tracker_image_deg())
 
+    def test_the_aiming_time_before_the_pilot_fires_is_the_dwell(self):
+        # --hand-dwell (user, 2026-12-18): longer when the detector keeps losing the balloon in
+        # the first seconds after the launch; the balloon must sit in the hand for that long
+        test = self.held_mission([2.0] * 200)
+        test.args = SimpleNamespace(hand_dwell=3.0)
+        with patch.object(mission.time, "monotonic", side_effect=itertools.count(1, .1)), patch.object(mission.time, "sleep"):
+            info = test.wait_for_the_hand()
+        self.assertTrue(info["within_tolerance"])
+        self.assertGreaterEqual(info["waited_s"], 3.0)                      # as long as it was asked to aim
+        self.assertEqual(info["dwell_s"], 3.0)
+        test = self.held_mission([2.0] * 200)
+        with patch.object(mission.time, "monotonic", side_effect=itertools.count(1, .1)), patch.object(mission.time, "sleep"):
+            info = test.wait_for_the_hand()
+        self.assertEqual(info["dwell_s"], mission.HAND_TRIGGER_DWELL_S)    # not asked: 0.5 s
+        self.assertGreaterEqual(info["waited_s"], 0.5)
+        self.assertLess(info["waited_s"], 3.0)
+        here = Path(mission.__file__).resolve()
+        base = ["--binary", str(here), "--eeprom", str(here)]          # only parsed, nothing is run
+        hand = ["--launcher", "--handheld-launcher"]
+        self.assertEqual(mission.parse_arguments([*base, *hand, "--hand-dwell", "3"]).hand_dwell, 3.0)
+        self.assertIsNone(mission.parse_arguments([*base, *hand]).hand_dwell)
+        # the aiming time is always available: a dwell longer than the hand's own 20 s to settle
+        # still ends settled (it used to be able to end as "did not settle" whatever the hand did)
+        test = self.held_mission([2.0] * 2000)
+        test.args = SimpleNamespace(hand_dwell=30.0)
+        with patch.object(mission.time, "monotonic", side_effect=itertools.count(1, .02)), \
+                patch.object(mission.time, "sleep"):
+            info = test.wait_for_the_hand()
+        self.assertTrue(info["within_tolerance"])
+        self.assertGreaterEqual(info["waited_s"], 30.0)
+        for refused in ("0", "-1", "nan", "inf"):
+            with self.subTest(refused=refused), contextlib.redirect_stderr(io.StringIO()), \
+                    self.assertRaises(SystemExit) as error:
+                mission.parse_arguments([*base, "--hand-dwell", refused])
+            self.assertEqual(error.exception.code, 2)
+        # a hand option: without --handheld-launcher it is refused like the others
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as error:
+            mission.parse_arguments([*base, "--launcher", "--hand-dwell", "3"])
+        self.assertEqual(error.exception.code, 2)
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as error:
+            mission.parse_arguments([*base, "--handheld-launcher", "--hand-dwell", "3"])   # and needs the launcher
+        self.assertEqual(error.exception.code, 2)
+
+    def test_a_hand_that_held_for_less_than_the_asked_aiming_time_is_recorded_unsettled(self):
+        # the balloon in the hand for the last second of the 20 s the hand keeps, the dwell 5 s:
+        # the launch is "did not settle" (and launched from anyway), by the asked dwell - not by
+        # the 0.5 s default
+        test = self.held_mission([3.0] * 440 + [2.0] * 200)       # 0.05 s a poll: in the hand from 22.0 s
+        test.args = SimpleNamespace(hand_dwell=5.0)
+        clock = SimpleNamespace(t=1000.0)
+        clock.monotonic = lambda: clock.t
+        clock.sleep = lambda s: setattr(clock, "t", clock.t + s)
+        with patch.object(mission.time, "monotonic", clock.monotonic), patch.object(mission.time, "sleep", clock.sleep):
+            info = test.wait_for_the_hand()
+        self.assertFalse(info["within_tolerance"])                # 3 s in the hand at the 25 s deadline: under the 5 s
+        self.assertEqual((info["dwell_s"], info["tolerance_deg"]), (5.0, 2.5))
+        self.assertAlmostEqual(info["waited_s"], 25.0, delta=0.1)   # the hand's 20 s and the 5 s of aiming
+
     def test_only_a_scripted_hand_held_launch_waits_for_the_hand(self):
-        class AfterTheWait(Exception):
+        class AfterTheReturn(Exception):
             pass
 
         class Interface:
@@ -3268,7 +3519,7 @@ class HandHeldLaunchMissionTest(unittest.TestCase):
 
             @property
             def control_sequence(self):                            # read right after the wait
-                raise AfterTheWait()
+                raise AfterTheReturn()
 
         def waits(launcher, trigger_mission):
             test = self.make_mission()
@@ -3282,7 +3533,7 @@ class HandHeldLaunchMissionTest(unittest.TestCase):
                 stages.append(test.stage)                       # what the supervision believes meanwhile
                 return original()
             test.wait_for_the_hand = Mock(side_effect=waiting)
-            with self.assertRaises(AfterTheWait):
+            with self.assertRaises(AfterTheReturn):
                 test.run_intercept(trigger_mission=trigger_mission)
             return test.wait_for_the_hand.call_count, stages
         held = SimpleNamespace(handheld=self.held())
@@ -3290,6 +3541,166 @@ class HandHeldLaunchMissionTest(unittest.TestCase):
         self.assertEqual(waits(held, False), (0, []))         # a pilot's own MISSION does not
         self.assertEqual(waits(SimpleNamespace(handheld=None), True), (0, []))
         self.assertEqual(waits(None, True), (0, []))
+
+    def held_at_phase(self, phases, offsets, wanted=0.0):
+        """A hand-held launch held for orbit phase `wanted`, polled on a clock that advances 0.05 s
+        per poll: the balloon's phase from `phases` (first: at the wait, then one per poll) and
+        its offset from the hold from `offsets` (one per poll inside the phase window); the last
+        value of each repeats. Returns (mission, clock)."""
+        test = self.make_mission()
+        test.args = SimpleNamespace(handheld_phase=wanted, balloon_orbit_radius=10.0, balloon_orbit_speed=6.0)
+        test.ros_iface = SimpleNamespace(tracker_state=2)
+        test.sample = Mock()
+        clock = SimpleNamespace(t=1000.0)
+        clock.monotonic = lambda: clock.t
+        clock.sleep = lambda s: setattr(clock, "t", clock.t + s)
+        phase_readings = itertools.chain(phases, itertools.repeat(phases[-1]))
+        offset_readings = itertools.chain(offsets, itertools.repeat(offsets[-1]))
+        test.handover_phase = Mock(side_effect=lambda state=None: next(phase_readings))
+        test.hand_offset_deg = Mock(side_effect=lambda: next(offset_readings))
+        test.hand_trigger_tolerance_deg = Mock(return_value=2.5)
+        return test, clock
+
+    def hold_for_phase(self, test, clock):
+        with patch.object(mission.time, "monotonic", clock.monotonic), \
+                patch.object(mission.time, "sleep", clock.sleep), \
+                patch.object(mission, "log"):
+            return test.wait_for_the_handheld_phase()
+
+    def test_the_hand_held_launch_fires_at_the_asked_phase_from_a_settled_hand(self):
+        test, clock = self.held_at_phase([-30.0, -12.0, -4.0, -2.0, 1.0], [1.2])
+        info = self.hold_for_phase(test, clock)
+        self.assertEqual((info["phase_requested_deg"], info["phase_at_wait_deg"], info["phase_at_trigger_deg"]),
+                         (0.0, -30.0, -2.0))                        # 4 deg short is not there yet, 2 is
+        self.assertEqual((info["offset_at_trigger_deg"], info["passes_let_by"], info["waited_s"]), (1.2, 0, 0.1))   # two polls' wait
+        self.assertEqual((test.sample.call_count, test.hand_offset_deg.call_count), (3, 1))   # only asked inside the window
+        # near the wrap the shortest phase difference counts
+        test, clock = self.held_at_phase([100.0, -179.5], [2.4], wanted=178.0)
+        info = self.hold_for_phase(test, clock)
+        self.assertEqual((info["phase_at_trigger_deg"], info["offset_at_trigger_deg"]), (-179.5, 2.4))
+
+    def test_a_pass_of_the_phase_with_the_hand_off_its_hold_is_let_by(self):
+        # the balloon at the phase, the hand 3.4 / 3.0 / 2.8 deg off its hold: not this orbit...
+        test, clock = self.held_at_phase([-30.0, -1.0, 1.5, 2.0, 30.0, -1.0], [3.4, 3.0, 2.8, 1.4])
+        info = self.hold_for_phase(test, clock)
+        self.assertEqual((info["passes_let_by"], info["phase_at_trigger_deg"], info["offset_at_trigger_deg"]),
+                         (1, -1.0, 1.4))                           # ...the next one, from the hold
+        self.assertEqual((test.sample.call_count, test.hand_offset_deg.call_count), (5, 4))
+        # a pass with no valid reading of the balloon is not a settled hand either
+        test, clock = self.held_at_phase([-30.0, 0.0, 40.0, 0.0], [None, 0.8])
+        info = self.hold_for_phase(test, clock)
+        self.assertEqual((info["passes_let_by"], info["offset_at_trigger_deg"]), (1, 0.8))
+
+    def test_a_balloon_lost_while_waiting_for_the_phase_is_not_launched_at(self):
+        test, clock = self.held_at_phase([-30.0, 0.0], [1.0])
+        test.ros_iface.tracker_state = 3
+        with patch.object(mission.time, "monotonic", clock.monotonic), \
+                patch.object(mission.time, "sleep", clock.sleep), patch.object(mission, "log"):
+            with self.assertRaisesRegex(RuntimeError, "vision lock lost while waiting for the hand-held launch phase"):
+                test.wait_for_the_handheld_phase()
+            # lost at the first poll, given up LOST_LOCK_GRACE_S later (to a poll): the same grace
+            # as the hand's wait
+            self.assertAlmostEqual(clock.t - 1000.0, mission.LOST_LOCK_GRACE_S, delta=0.06)
+            self.assertEqual(test.hand_offset_deg.call_count, 0)       # never asked whether the hand settled
+            # a flicker shorter than the grace does not: the hold goes on to the phase
+            clock.t = 1000.0
+            test, clock = self.held_at_phase([40.0, -60.0, 0.0], [1.0])
+            flicker = itertools.count()
+
+            def state_flips():
+                test.ros_iface.tracker_state = 3 if next(flicker) < 5 else 2     # 0.25 s lost, then back
+            test.sample = Mock(side_effect=state_flips)
+            info = test.wait_for_the_handheld_phase()
+            self.assertEqual(info["phase_at_trigger_deg"], 0.0)
+            self.assertEqual(info["passes_let_by"], 0)
+
+    def test_the_phase_wait_lets_each_pass_by_once_and_tolerates_a_second_flicker(self):
+        # three passes of the phase, the hand off its hold each time: counted once per pass
+        phases = [-30.0, -1.0, 1.0, 1.0, 40.0, -1.0, 1.0, 1.0, 40.0, -1.0, 1.0, 1.0, 40.0, -1.0]
+        test, clock = self.held_at_phase(phases, [3.4] * 9 + [1.2])
+        info = self.hold_for_phase(test, clock)
+        self.assertEqual(info["passes_let_by"], 3)
+        self.assertEqual(info["phase_at_trigger_deg"], -1.0)
+        # the lock flickers twice, each shorter than the grace: the hold goes on to the phase
+        test, clock = self.held_at_phase([40.0, -60.0, 0.0], [1.0])
+        flicker = itertools.count()
+
+        def state_flips():
+            test.ros_iface.tracker_state = 3 if (next(flicker) % 40) < 5 else 2
+        test.sample = Mock(side_effect=state_flips)
+        info = self.hold_for_phase(test, clock)
+        self.assertEqual(info["phase_at_trigger_deg"], 0.0)
+
+    def test_the_hand_held_phase_must_arrive(self):
+        test, clock = self.held_at_phase([-40.0], [1.0])
+        orbit_s = 2 * math.pi * 10.0 / 6.0
+        with self.assertRaisesRegex(RuntimeError, "did not come to the hand-held launch phase 0 deg"):
+            self.hold_for_phase(test, clock)
+        self.assertAlmostEqual(clock.t - 1000.0, 2 * orbit_s + 10.0, delta=0.06)   # one orbit to let by, one to fire in
+        self.assertEqual(test.hand_offset_deg.call_count, 0)           # never inside the window
+
+    def test_the_hand_held_launch_waits_for_the_phase_only_when_asked_and_still_only_held(self):
+        class AfterTheReturn(BaseException):      # run() reports exceptions of the return as RTH FAIL
+            pass
+
+        class Interface:
+            tracker_state = 2
+            mission_event = None
+
+            @property
+            def control_sequence(self):                       # read right after the waits
+                raise AfterTheReturn()
+
+        def waits(launcher, **options):
+            test = self.make_mission()
+            test.launcher, test.ros_iface = launcher, Interface()
+            test.client = SimpleNamespace(getMultirotorState=Mock(return_value=SimpleNamespace(timestamp=0)))
+            test.args = SimpleNamespace(**options)
+            test.hand_trigger = {}
+            order, stages = [], []
+            for name, info in (("wait_for_the_hand", {}), ("wait_for_the_handheld_phase", {"phase_at_trigger_deg": 1.0})):
+
+                def waiting(name=name, info=info):
+                    order.append(name)
+                    stages.append(test.stage)                # what the supervision believes meanwhile
+                    if name == "wait_for_the_hand":
+                        test.hand_trigger["waited_s"] = 0.5
+                    return info
+                setattr(test, name, Mock(side_effect=waiting))
+            with self.assertRaises(AfterTheReturn):
+                test.run_intercept(trigger_mission=True)
+            return order, stages, test.hand_trigger
+
+        held = SimpleNamespace(handheld=self.held())
+        # the phase hold follows the hand's wait (in that order), craft still held, and goes
+        # into the launch record next to the hand's own
+        self.assertEqual(waits(held, handheld_phase=-120.0),
+                         (["wait_for_the_hand", "wait_for_the_handheld_phase"], ["track", "track"],
+                          {"waited_s": 0.5, "phase": {"phase_at_trigger_deg": 1.0}}))
+        self.assertEqual(waits(held, handheld_phase=None), (["wait_for_the_hand"], ["track"], {"waited_s": 0.5}))
+        self.assertEqual(waits(held), (["wait_for_the_hand"], ["track"], {"waited_s": 0.5}))   # not asked
+        self.assertEqual(waits(SimpleNamespace(handheld=None), handheld_phase=0.0), ([], [], {}))
+        self.assertEqual(waits(None, handheld_phase=0.0), ([], [], {}))
+
+    def test_handheld_phase_option_is_refused_before_takeoff_unless_it_applies(self):
+        here = Path(mission.__file__).resolve()
+        base = ["--binary", str(here), "--eeprom", str(here)]          # only parsed, nothing is run
+        hand = ["--launcher", "--handheld-launcher", "--balloon-motion", "orbit"]
+        args = mission.parse_arguments([*base, *hand, "--handheld-phase", "-120"])
+        self.assertEqual(args.handheld_phase, -120.0)
+        self.assertIsNone(mission.parse_arguments([*base, *hand]).handheld_phase)
+        for refused in ([*hand, "--handheld-phase", "nan"],                 # not a finite angle...
+                        [*hand, "--handheld-phase", "inf"],                 # ...while everything else applies
+                        ["--launcher", "--handheld-phase", "0"],            # an auto-aiming launcher
+                        ["--handheld-phase", "0"],                          # no launcher at all
+                        [*hand, "--interactive", "--handheld-phase", "0"],  # a pilot's own MISSION
+                        ["--launcher", "--handheld-launcher", "--handheld-phase", "0"],   # a hovering balloon
+                        ["--launcher", "--balloon-motion", "orbit", "--handheld-phase", "0"],   # an auto-aiming launcher
+                        [*hand, "--balloon-script", "", "--handheld-phase", "0"]):      # an external one
+            with self.subTest(refused=refused), contextlib.redirect_stderr(io.StringIO()), \
+                    self.assertRaises(SystemExit) as error:
+                mission.parse_arguments([*base, *refused])
+            self.assertEqual(error.exception.code, 2)
 
 if __name__ == "__main__":
     unittest.main()

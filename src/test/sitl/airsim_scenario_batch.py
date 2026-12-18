@@ -487,9 +487,12 @@ def analyze_flight(flight_dir, scenario, config=None):
         launch_roll_deg=rpy[0] if rpy else None,
         launch_held_rate_dps=finite_tuple(conditions.get("held_rate_rms_dps"), 3),
         launch_sway_commanded_dps=finite_tuple(conditions.get("sway_rate_rms_dps"), 3),
-        # the pilot's wait for a settled hand: {waited_s, tolerance_deg, within_tolerance} or None
+        # the pilot's wait for a settled hand: {waited_s, tolerance_deg, within_tolerance} or None;
+        # with --handheld-phase also its phase record {phase_at_trigger_deg, offset_at_trigger_deg, ...}
         launch_hand_trigger=(conditions.get("hand_trigger")
                              if isinstance(conditions.get("hand_trigger"), dict) else None),
+        launch_hand_phase_deg=number(((conditions.get("hand_trigger") or {}).get("phase") or {}).get(
+            "phase_at_trigger_deg")) if isinstance(conditions.get("hand_trigger"), dict) else None,
         launch_tracker_up_deg=number(conditions.get("tracker_up_deg")),
         launch_tracker_left_deg=number(conditions.get("tracker_left_deg")))
     # The launch phase is only judged on flights that engaged: a flight that stopped before
@@ -541,6 +544,7 @@ def median(values):
 
 
 RTH_OUTCOMES = ("returned", "failed", "degraded", "degraded-landed")   # after arming; "not-launched-home" is none
+RTH_SKIPPED = "skipped"   # the mission's --no-return: the return was deliberately not flown (control tuning)
 
 
 def scenario_stats(flights):
@@ -570,6 +574,7 @@ def scenario_stats(flights):
              for name in sorted({f["rth"] for f in flights if f.get("rth")})},
         rth_attempted=len(returns),
         rth_returned=sum(1 for f in returns if f["rth"] == "returned"),
+        rth_skipped=sum(1 for f in flights if f.get("rth") == RTH_SKIPPED),
         passes=len(passes),
         problems=[f["run"] for f in flights if flight_problem(f)])
 
@@ -668,8 +673,13 @@ def handheld_problem(flight):
     unsettled = None
     if gate is not None:
         # The pilot fired with the balloon within `gate` of where it is held (or gave up waiting):
-        # both image angles and the angle off the axis are then bounded by that, tightly.
-        if not trigger.get("within_tolerance"):
+        # both image angles and the angle off the axis are then bounded by that, tightly. With
+        # --handheld-phase the trigger waits for that too, whatever the hand's own wait ended as:
+        # its record of the balloon's offset at the trigger is the verdict then.
+        phase = trigger.get("phase") if isinstance(trigger.get("phase"), dict) else {}
+        at_trigger = number(phase.get("offset_at_trigger_deg"))
+        settled = bool(trigger.get("within_tolerance")) or (at_trigger is not None and at_trigger <= gate)
+        if not settled:
             unsettled = (f"the balloon did not settle within {gate:.1f} deg of the hold before the trigger "
                          f"(waited {number(trigger.get('waited_s')) or 0.0:.0f} s)")
         image_tolerance = gate + HANDHELD_SETTLED_SLACK_DEG
@@ -758,9 +768,16 @@ def judge(scenario, stats, criteria):
                          f"(要求 ≤ {criteria.max_median_miss_m:.2f} / ≤ {criteria.max_miss_m:.2f} m)"))
     else:
         verdicts.append(("miss", None, "没有可用的真值"))
+    skipped = stats.get("rth_skipped", 0)
     if stats["rth_attempted"]:
-        verdicts.append(("rth", stats["rth_returned"] == stats["rth_attempted"],
-                         f"{stats['rth_returned']}/{stats['rth_attempted']} 返回"))
+        detail = f"{stats['rth_returned']}/{stats['rth_attempted']} 返回"
+        if skipped:
+            detail += f",{skipped} 架未飞返航(--no-return)"
+        verdicts.append(("rth", stats["rth_returned"] == stats["rth_attempted"], detail))
+    elif skipped:
+        # --no-return: the return was deliberately not flown, so nothing here says whether it
+        # works - not judged (the batch then ends incomplete, exit code 2), never passed by silence
+        verdicts.append(("rth", None, f"返航未飞({skipped} 架 --no-return):未判定"))
     if stats["problems"]:
         verdicts.append(("integrity", False, "有不能算作正常完成的架次: " + ", ".join(stats["problems"])))
     return verdicts
@@ -854,6 +871,8 @@ def render_summary(meta, flights, stats, verdicts, criteria):
     for f in flights:
         p = f["pass"]
         notes = []
+        if f.get("launch_hand_phase_deg") is not None:
+            notes.append(f"手持发射相位 {f['launch_hand_phase_deg']:.0f}°")
         if f.get("handover_phase_deg") is not None:
             asked = f.get("handover_phase_asked_deg")
             notes.append(f"MISSION 时刻气球轨道相位 {f['handover_phase_deg']:.0f}°"
@@ -903,6 +922,7 @@ def render_summary(meta, flights, stats, verdicts, criteria):
 CRITERION_LABELS = {"flights": "架次", "launch": "发射段", "hit_rate": "命中率", "miss": "撞前脱靶",
                     "rth": "返航", "integrity": "完成情况"}
 RTH_LABELS = {"returned": "返回", "failed": "失败", "not-launched-home": "未起飞",
+              "skipped": "跳过(--no-return)",
               "degraded": "降级降落(未返航)", "degraded-landed": "降级降落(未返航)"}
 
 

@@ -1073,6 +1073,35 @@ class ScenarioBatchTest(unittest.TestCase):
         self.assertEqual(batch.problem_label("return not flown (collision emergency stop)"),
                          "没有执行返航(collision emergency stop)")
 
+    def test_a_return_that_was_deliberately_not_flown_is_neither_judged_nor_a_problem(self):
+        # the mission's --no-return (2026-12-18): the return is recorded as skipped - a clean run
+        # whose return says nothing. It is not judged (never passed by silence: a scenario of only
+        # such flights cannot be judged on its returns and the batch ends incomplete), and the
+        # flights that did return are still counted, with the skipped ones named.
+        def flight(run, rth):
+            return dict(scenario="fast", run=run, intercept_attempted=True, hit=True, outcome="hit",
+                        closest_m=0.6, duration_s=7.3, rth=rth, rth_error=None, error=None, failure=None,
+                        rth_inhibited=False, mission_passed=True, timed_out=False, missing_report=False,
+                        ground_launch=1, boost_end_s=0.27, boost_end_reason="latch release",
+                        balloon_struck=False, balloon_max_offset_m=None, balloon_exited=False, leftovers=[],
+                        launch="ground", truth_samples=900, origin=None, takeoff_offset_m=None,
+                        physics_diverged=False,
+                        **{"pass": dict(strike=True, closest_m=0.6, miss_m=0.2, up_m=0.0, cross_m=0.0,
+                                        t_closest=1.0)})
+        skipped = [flight("fast_r1", "skipped"), flight("fast_r2", "skipped"), flight("fast_r3", "skipped")]
+        for f in skipped:
+            self.assertIsNone(batch.flight_problem(f))
+        self.assertEqual(batch.RTH_LABELS["skipped"], "跳过(--no-return)")
+        stats = batch.scenario_stats(skipped)
+        self.assertEqual((stats["rth_attempted"], stats["rth_skipped"]), (0, 3))
+        verdicts = judged(batch.SCENARIOS["fast"], skipped)
+        self.assertEqual(verdicts["rth"], (None, "返航未飞(3 架 --no-return):未判定"))
+        self.assertNotIn("integrity", verdicts)
+        verdicts = judged(batch.SCENARIOS["fast"], [skipped[0], flight("fast_r2", "returned")])
+        self.assertEqual(verdicts["rth"], (True, "1/1 返回,1 架未飞返航(--no-return)"))
+        verdicts = judged(batch.SCENARIOS["fast"], [skipped[0], flight("fast_r2", "failed")])
+        self.assertEqual(verdicts["rth"], (False, "0/1 返回,1 架未飞返航(--no-return)"))
+
     def test_analyze_uses_the_profile_the_batch_was_flown_with(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory) / "batch"
@@ -1312,6 +1341,29 @@ class HandHeldBatchTest(unittest.TestCase):
         self.assertIn("+8.9", batch.handheld_note(f))
         self.assertIn("手抖 2.3°/s", batch.handheld_note(f))
         self.assertEqual(batch.handheld_problem(f), None)
+
+    def test_a_phase_pinned_launch_is_judged_by_where_the_balloon_was_at_the_trigger(self):
+        # --handheld-phase (2026-12-18): the trigger waits for the balloon to sit in the hand at
+        # that orbit angle, whatever the hand's own wait ended as. Its record of the balloon's
+        # offset at the trigger is the verdict then, and the phase flown is kept and shown.
+        phase = {"hand_trigger": {"waited_s": 20.0, "tolerance_deg": 2.5, "within_tolerance": False,
+                                  "phase": {"phase_at_trigger_deg": 1.8, "offset_at_trigger_deg": 1.2,
+                                            "passes_let_by": 1}}}
+        with tempfile.TemporaryDirectory() as directory:
+            f = self.analyze(directory, "handheld_r1", dict(self.CONDITIONS, **phase))
+        self.assertEqual(f["launch_hand_trigger"]["within_tolerance"], False)
+        self.assertAlmostEqual(f["launch_hand_phase_deg"], 1.8)
+        self.assertIsNone(batch.handheld_problem(f))                 # 1.2 deg off the hold at the trigger: settled
+        off_hold = {"hand_trigger": {"waited_s": 20.0, "tolerance_deg": 2.5, "within_tolerance": False,
+                                     "phase": {"phase_at_trigger_deg": 1.8, "offset_at_trigger_deg": 3.4}}}
+        with tempfile.TemporaryDirectory() as directory:
+            f = self.analyze(directory, "handheld_r1", dict(self.CONDITIONS, **off_hold))
+        self.assertIn("did not settle", batch.handheld_problem(f))    # the phase record says 3.4 deg: not settled
+        # the hand's own wait alone, as before: its verdict stands
+        with tempfile.TemporaryDirectory() as directory:
+            f = self.analyze(directory, "handheld_r1", dict(self.CONDITIONS, **self.NEVER_SETTLED))
+        self.assertIsNone(f["launch_hand_phase_deg"])
+        self.assertIn("did not settle", batch.handheld_problem(f))
 
     def test_the_pilots_wait_bounds_the_launch_tightly(self):
         # The pilot fired with the balloon within 2.5 deg of where it is held, so the tracker's

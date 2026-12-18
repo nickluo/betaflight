@@ -532,6 +532,29 @@ over the 3 s before MISSION. A hand too rough to settle is launched from anyway
 and the record says so; a balloon lost from the tracker meanwhile ends the wait
 as a lost lock, not as the hand's fault.
 
+Two of the runner's options change that wait (2026-12-18). `--hand-dwell S` is
+the aiming time - the balloon must sit in the hand for that long before the
+pilot fires (the 0.5 s above is the default) - to give when the detector keeps
+losing the balloon in the first seconds after the launch; the hand keeps its 20 s
+to settle on top. `--handheld-phase DEG` pins the balloon's orbit angle at the
+trigger (the angles are `--handover-phase`'s; it needs an orbiting balloon and
+the scripted hand-held launch): the trigger then waits for the balloon to be at
+that angle *and* within the hand's tolerance, letting each pass by while it is
+not, and the launch record carries the phase flown (`hand_trigger.phase`). The
+orbit phase at the trigger is otherwise whatever the start-up timing gives, and
+the hit rate against a turning balloon depends on it - so flights that compare
+control variants on one geometry pin it. `--tracker-conf P` lowers the
+tracker's YOLO confidence threshold for one flight (the tracker's own is 0.4;
+the balloon's score is about 0.55 at 70 m on open sky, and less against trees).
+`--no-return` (simulator only) ends a flight after the engagement without the
+one-key return, for runs that tune the interceptor's control: MISSION is taken
+off the link, the throttle goes low and the craft is left to come down where it
+is; once it is still (at least 20 s) it is disarmed through the RC stream and
+the disarm confirmed. The return is then recorded as `skipped` and the batch
+does not judge it (a scenario of only such flights ends "cannot be judged", exit
+code 2); a craft that has not come down within the wait is disarmed anyway and
+its return recorded as failed.
+
 The camera is one axis above the nose, so rolling the craft swings it sideways -
 19 deg of roll is 24 deg of azimuth at the launch geometry - and the craft is
 yawed and pitched to keep the balloon where the hand holds it (the real craft

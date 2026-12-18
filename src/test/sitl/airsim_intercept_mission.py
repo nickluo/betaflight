@@ -97,6 +97,9 @@ HAND_TRIGGER_TREMOR_SHARE = 0.25       # a quarter of the tremor (deg per deg/s)
 HAND_TRIGGER_DWELL_S = 0.5
 HAND_TRIGGER_WAIT_S = 20.0
 LOST_LOCK_GRACE_S = 2.0                # as long as the engagement gives a lost target
+NO_RETURN_WAIT_S = 20.0                 # --no-return: at least this long for the craft to come down...
+NO_RETURN_DESCENT_M_S = 4.0             # ...and height / this + 10 s when the craft ends higher
+NO_RETURN_REST_M_S = 0.4                # ...and this still for a second counts as down
 MISSION_WAIT = 100.0
 RTH_WAIT = 240.0
 # A return has landed when the craft comes to rest on a surface this close to home, horizontally
@@ -385,9 +388,23 @@ def rescue_controller(modes):
     return None
 
 
+def tracker_launch_args(conf=None):
+    """The tracker's launch arguments: the debug image on, the prediction off - and with
+    --tracker-conf a lower YOLO confidence threshold for this flight (a balloon the detector keeps
+    losing: small, or seen against trees; its score at 70 m is about 0.55 even on open sky).
+    Without it the tracker's own default (0.4) stands, as in every flight before 2026-12-18."""
+    args = ["show_video:=True", "publish_prediction:=False"]
+    if conf is not None:
+        # positional decimals: launch_ros reads the argument with yaml.safe_load, and "1e-05" is a
+        # string to it - the tracker then dies on a parameter of the wrong type
+        args.append(f"yolo_conf_threshold:={conf:.6f}".rstrip("0"))
+    return args
+
+
 def mission_passed(phases, error):
+    # "skipped": --no-return, a control-tuning flight in the simulator whose return was not flown
     return (error is None and phases.get("intercept", {}).get("outcome") == "hit"
-            and phases.get("rth", {}).get("outcome") == "returned")
+            and phases.get("rth", {}).get("outcome") in ("returned", "skipped"))
 
 
 def landed_at_home(distance, height, velocity):
@@ -1247,13 +1264,7 @@ class InterceptMission:
             raise RuntimeError("FC never got a GPS fix from the sim (virtual GPS)")
         log("FC GPS fix acquired (>=8 sats)")
 
-        tracker = ManagedProcess(
-            "airsim_tracker", self.ros_launch_argv(
-                "airsim_tracker", "launch.py", ["show_video:=True", "publish_prediction:=False"]),
-            log_path=self.workdir / "tracker.log")
-        tracker.start()
-        self.processes.append(tracker)
-        self.wait_for_ros_topic("/fpv/target_bbox", 30)
+        self.start_tracker()
         log("tracker up (/fpv/target_bbox present)")
 
         config_path = self.args.ros_ws / "install/drone_interceptor/share/drone_interceptor/config/relative_imm_ukf_params.yaml"
@@ -1302,6 +1313,19 @@ class InterceptMission:
         interceptor.wait_for_log("Relative IMM-UKF node ready", 30)
         self.wait_for_ros_topic("/fpv/control_command", 30)
         log("interceptor up (/fpv/control_command present)")
+
+    def start_tracker(self):
+        """The tracker node with the mission's launch arguments (tracker_launch_args: --tracker-conf
+        when given), started and among this flight's processes."""
+        tracker_conf = getattr(self.args, "tracker_conf", None)
+        if tracker_conf is not None:
+            log(f"tracker: YOLO confidence threshold {tracker_conf}")
+        tracker = ManagedProcess(
+            "airsim_tracker", self.ros_launch_argv("airsim_tracker", "launch.py", tracker_launch_args(tracker_conf)),
+            log_path=self.workdir / "tracker.log")
+        tracker.start()
+        self.processes.append(tracker)
+        self.wait_for_ros_topic("/fpv/target_bbox", 30)
 
     def start_balloon(self):
         dx, dy = self.args.balloon_x, self.args.balloon_y
@@ -2005,8 +2029,10 @@ class InterceptMission:
         HAND_TRIGGER_DWELL_S. A hand too rough to settle there is launched from anyway, and the
         launch record says so. Returns what happened, for that record."""
         tolerance = self.hand_trigger_tolerance_deg()
+        dwell = self.hand_dwell_s()
         began, since, lost_since = time.monotonic(), None, None
-        while time.monotonic() - began < HAND_TRIGGER_WAIT_S:
+        # the aiming time is always available: the hand keeps its HAND_TRIGGER_WAIT_S to settle
+        while time.monotonic() - began < HAND_TRIGGER_WAIT_S + dwell:
             self.sample()                         # the supervision every other wait runs
             if self.ros_iface.tracker_state != 2:
                 # The lock was good when this wait began (run_intercept's lock test): a balloon
@@ -2022,18 +2048,76 @@ class InterceptMission:
             offset = self.hand_offset_deg()
             if offset is not None and offset <= tolerance:
                 since = since if since is not None else time.monotonic()
-                if time.monotonic() - since >= HAND_TRIGGER_DWELL_S:
+                if time.monotonic() - since >= dwell:
                     break
             else:
                 since = None
             time.sleep(0.05)
         self.hand_trigger = {"waited_s": time.monotonic() - began, "tolerance_deg": tolerance,
+                             "dwell_s": dwell,
                              "within_tolerance": since is not None
-                             and time.monotonic() - since >= HAND_TRIGGER_DWELL_S}
+                             and time.monotonic() - since >= dwell}
         log(f"hand-held launch: the balloon "
             f"{'settled within' if self.hand_trigger['within_tolerance'] else 'did not settle within'} "
-            f"{tolerance:.1f} deg of where it is held after {self.hand_trigger['waited_s']:.1f} s")
+            f"{tolerance:.1f} deg of where it is held after {self.hand_trigger['waited_s']:.1f} s "
+            f"(aimed {dwell:.1f} s)")
         return self.hand_trigger
+
+    def hand_dwell_s(self):
+        """How long the balloon must sit where the hand holds it before the pilot fires
+        (--hand-dwell; HAND_TRIGGER_DWELL_S unless given): the aiming time. Longer when the
+        detector keeps losing the balloon in the first seconds after the launch - the tracker's
+        template and the gimbal's AIM loop get longer to settle on it (user, 2026-12-18)."""
+        dwell = getattr(self.args, "hand_dwell", None)
+        return HAND_TRIGGER_DWELL_S if dwell is None else dwell
+
+    def wait_for_the_handheld_phase(self):
+        """Hand-held launcher, --handheld-phase: the pilot holds the launch until the balloon
+        reaches that orbit angle AND sits where the hand holds it, the craft still held and the
+        launcher still following the balloon. Without the phase the trigger is whatever the
+        start-up timing gave (run_intercept); with it two flights, or two control variants, are
+        launched into the same geometry, from the same hold. A balloon that comes round while
+        the hand is off its hold is let pass: the launch waits for the next orbit, as a pilot
+        would. The balloon lost for longer than the grace ends the wait as the wait for the hand
+        does - nothing is launched at a balloon the tracker does not have. Returns what
+        happened, for the launch record."""
+        wanted = self.args.handheld_phase
+        info = {"phase_requested_deg": wanted, "phase_at_wait_deg": round(self.handover_phase(), 1),
+                "passes_let_by": 0}
+        began, lost_since, inside = time.monotonic(), None, False
+        orbit_s = 2 * math.pi * self.args.balloon_orbit_radius / self.args.balloon_orbit_speed
+        deadline = began + 2 * orbit_s + 10.0
+        while True:
+            if time.monotonic() >= deadline:
+                raise RuntimeError(f"balloon did not come to the hand-held launch phase {wanted:g} deg with "
+                                   f"the balloon settled in the hand within {deadline - began:.0f} s")
+            self.sample()                         # the supervision every other wait runs
+            if self.ros_iface.tracker_state != 2:
+                lost_since = lost_since or time.monotonic()
+                if time.monotonic() - lost_since >= LOST_LOCK_GRACE_S:
+                    raise RuntimeError("vision lock lost while waiting for the hand-held launch phase "
+                                       f"(tracker_state={self.ros_iface.tracker_state})")
+                time.sleep(0.05)
+                continue
+            lost_since = None
+            phase = self.handover_phase()
+            near = abs(phase_error_deg(phase, wanted)) <= HANDOVER_PHASE_TOLERANCE_DEG
+            if not near:
+                inside = False
+            else:
+                offset = self.hand_offset_deg()   # None: no valid reading, i.e. not seen settled
+                if offset is not None and offset <= self.hand_trigger_tolerance_deg():
+                    break
+                if not inside:                    # this pass counts once, on entering the window
+                    info["passes_let_by"] += 1
+                inside = True
+            time.sleep(0.05)
+        info.update(phase_at_trigger_deg=round(phase, 1), offset_at_trigger_deg=round(offset, 1),
+                    waited_s=round(time.monotonic() - began, 1))
+        log(f"hand-held launch: the balloon at orbit phase {phase:.1f} deg (asked {wanted:g} deg), "
+            f"{offset:.1f} deg from where it is held, after {info['waited_s']:.1f} s"
+            + (f" and {info['passes_let_by']} pass(es) let by" if info["passes_let_by"] else ""))
+        return info
 
     def release_launcher_on_command(self, control_before_launch, start, result):
         hold = getattr(self.args, "launcher_release_delay", 0.0)
@@ -2099,7 +2183,8 @@ class InterceptMission:
             # at 92 m and re-initializes on it; 2 of 34 hover handovers triggered on one good
             # sample inside such a flap and were dismissed at once): it moved the phase by 27 deg
             # and the hit rate with it, so it is not in place. The hover handover pins its phase
-            # (--handover-phase) and is not exposed.
+            # (--handover-phase) and is not exposed; --handheld-phase pins it here for flights
+            # that compare control variants on one geometry. The default leaves it to the timing.
             deadline = time.monotonic() + 10
             while time.monotonic() < deadline and self.ros_iface.tracker_state != 2:
                 self.sample()
@@ -2114,6 +2199,8 @@ class InterceptMission:
                 self.stage = "track"
                 try:
                     self.wait_for_the_hand()
+                    if getattr(self.args, "handheld_phase", None) is not None:
+                        self.hand_trigger["phase"] = self.wait_for_the_handheld_phase()
                 finally:
                     self.stage = "mission"
         control_before_launch = self.ros_iface.control_sequence
@@ -2482,6 +2569,74 @@ class InterceptMission:
             raise AssertionError(
                 f"GPS Rescue controller did not engage; {self.rth_diagnostics()}") from None
         return self.supervise_rth_return(time.monotonic())
+
+    def end_without_return(self):
+        """--no-return: the end of a flight that tunes the interceptor's control in the simulator.
+        The engagement over, the craft is not flown home: MISSION is taken off the link, the
+        sticks are centred with the throttle low, and the craft comes down where it is. Once it
+        has been still for a second it is disarmed through the RC stream and the disarm
+        confirmed, as the cleanup does for a craft on the ground: the simulator's rotors take the
+        FC's last motor frame and keep it, so a flight that ends with the motors turning leaves a
+        craft that sinks at a walk, and the next flight's launch check fails (2026-12-18). The
+        return is recorded as skipped; nothing about it is judged. A craft that has not come
+        down within the wait - NO_RETURN_WAIT_S, or its height over NO_RETURN_DESCENT_M_S plus
+        10 s when it ends high (a hover handover descends under alt-hold at 5 m/s from 80 m) - is
+        disarmed anyway, and that is a failed return, not a skipped one. A craft on the ground
+        or never released ends as in return_home."""
+        self.stage = "rth"
+        if self.on_the_ground():
+            log("nothing to return: the craft is on the ground; the cleanup disarms it")
+            self.stop_live_mission()
+            self.report["phases"]["rth"] = {"outcome": "not-launched-home", "reason": "on the ground"}
+            return
+        if self.launcher is not None and not self.launcher.released and self.launcher.pivot is not None:
+            if self.rc is not None:
+                self.rc.set(arm=joystick.RC_MIN_US, throttle=1000)
+            self.report["phases"]["rth"] = {"outcome": "not-launched-home"}
+            return
+        self.stop_live_mission()
+        if self.rc is None:
+            raise RuntimeError("--no-return needs the RC stream")
+        self.rc.set(roll=1500, pitch=1500, yaw=1500, throttle=1000, trigger=joystick.RC_MIN_US)
+        try:
+            height = max(0.0, self.origin[2] - self.gt()["pos"][2])
+        except Exception:            # noqa: BLE001 - an unreadable height leaves the floor
+            height = 0.0
+        wait_s = max(NO_RETURN_WAIT_S, height / NO_RETURN_DESCENT_M_S + 10.0)
+        log("return skipped (--no-return): MISSION off, throttle low; the craft is left to come down")
+        began, still_since = time.monotonic(), None
+        while time.monotonic() - began < wait_s:
+            state = self.sample()
+            self.check_not_diverged(state)    # as the return supervisions do
+            if 0 not in state["modes"]:          # the bridge's collision stop, a failsafe: down already
+                break
+            if math.hypot(*state["vel"]) < NO_RETURN_REST_M_S:
+                still_since = still_since or time.monotonic()
+                if time.monotonic() - still_since >= 1.0:
+                    break
+            else:
+                still_since = None
+            time.sleep(0.1)
+        came_down_s = time.monotonic() - began
+        armed = 0 in self.modes()[0]
+        at_rest = not armed or (still_since is not None and time.monotonic() - still_since >= 1.0)
+        if armed:
+            self.rc.set(arm=joystick.RC_MIN_US, throttle=1000, yaw=1500,
+                        trigger=joystick.RC_MIN_US, switch3=joystick.RC_MIN_US)
+            self.rc.set_mode("ACRO")
+            deadline = time.monotonic() + 5.0
+            while 0 in self.modes()[0]:
+                if time.monotonic() >= deadline:
+                    raise RuntimeError("FC did not confirm the --no-return disarm")
+                time.sleep(0.05)
+        if not at_rest:
+            self.report["phases"]["rth"] = {"outcome": "failed", "reason": "--no-return",
+                                            "down_s": round(came_down_s, 1)}
+            raise RuntimeError(f"--no-return: the craft had not come down within {wait_s:.0f} s "
+                               "and was disarmed in the air")
+        log(f"craft disarmed {came_down_s:.1f} s after the engagement (return skipped)")
+        self.report["phases"]["rth"] = {"outcome": "skipped", "reason": "--no-return",
+                                        "down_s": round(came_down_s, 1)}
 
     def supervise_rth_return(self, start):
         """Homing supervision: watch the rescue fly home, land and auto-disarm."""
@@ -2957,7 +3112,10 @@ class InterceptMission:
             else:
                 if self.armed_once and not self.hard_collision:
                     try:
-                        self.return_home()
+                        if getattr(self.args, "no_return", False):
+                            self.end_without_return()
+                        else:
+                            self.return_home()
                     except Exception as exc:
                         log(f"RTH FAIL: {exc}")
                         self.report["phases"]["rth"] = {"outcome": "failed", "error": str(exc)}
@@ -3042,6 +3200,8 @@ def load_yaml_config(path, parser):
         else:
             if isinstance(action, argparse.BooleanOptionalAction):
                 valid = type(value) is bool
+            elif isinstance(action, (argparse._StoreTrueAction, argparse._StoreFalseAction)):
+                valid = type(value) is bool        # --no-return, --attitude-trace: never a quoted "false"
             elif action.type is int:
                 valid = type(value) is int
             elif action.type is float:
@@ -3140,9 +3300,34 @@ def parse_arguments(argv=None):
                         help="hand-held launcher: rms angular rate of the hand's sway per axis (deg/s); "
                              "0 = a steady hand. Default 2 (the real launches measured 1.2-3.6 per "
                              "axis over the 5 s before MISSION)")
+    parser.add_argument("--hand-dwell", type=float, default=None, metavar="S",
+                        help="hand-held launcher: aim this long before the pilot fires - the balloon must sit "
+                             "where the hand holds it for this many seconds (default 0.5). Longer when the "
+                             "detector keeps losing the balloon in the first seconds after the launch; it moves "
+                             "the balloon's orbit phase at the trigger unless --handheld-phase is given. The hand "
+                             "keeps its own 20 s to settle on top")
     parser.add_argument("--handheld-seed", type=int, default=None,
                         help="hand-held launcher: seed of the hand's sway, to fly the same sway again "
                              "(the seed flown is in report.json). Default: a new one per flight")
+    parser.add_argument("--handheld-phase", type=float, default=None, metavar="DEG",
+                        help="hand-held launcher (scripted trigger, orbiting balloon): hold the launch "
+                             "until the balloon reaches this orbit angle, then fire - the same angles as "
+                             "--handover-phase (0 = the orbit's entry point, its farthest from the "
+                             "launcher with balloon_y = 0). For comparing control variants on one "
+                             "geometry; the launch record carries the phase flown. Default: fire as "
+                             "soon as the balloon settles in the hand, at whatever phase it is")
+    parser.add_argument("--tracker-conf", type=float, default=None, metavar="P",
+                        help="the tracker's YOLO confidence threshold for this flight (0..1; default: the "
+                             "tracker's own, 0.4). Lower it when the detector keeps losing the balloon at the "
+                             "launch - small, or seen against trees rather than sky")
+    parser.add_argument("--no-return", action="store_true",
+                        help="simulator only, for flights that tune the interceptor's control: after the "
+                             "engagement (hit, miss or abort) do not fly the one-key return. MISSION is taken "
+                             "off the link, the throttle goes low and the craft is left to come down where it "
+                             "is; once it is still (at least 20 s, longer when it ends high) it is disarmed and "
+                             "the disarm confirmed, as the cleanup does on the ground. The return is recorded "
+                             "as 'skipped' and nothing about it is judged; a craft that has not come down "
+                             "within the wait is disarmed anyway and its return recorded as failed")
     parser.add_argument("--launcher-release-delay", type=float, default=0.0,
                         help="launch hold: keep the launcher constraint this many seconds after the "
                              "first interceptor control command before releasing (default 0 = release at "
@@ -3232,11 +3417,11 @@ def parse_arguments(argv=None):
                          "--pitch-aim is for the airborne handover")
         args.pitch_aim = None   # the bridge yaml's value: not passed, not calibrated
     handheld = ("handheld_target_up", "handheld_target_left", "handheld_roll", "handheld_tremor",
-                "handheld_seed")
+                "handheld_seed", "handheld_phase", "hand_dwell")
     if not args.handheld_launcher:
         if any(getattr(args, name) is not None for name in handheld):
-            parser.error("--handheld-target-up/-target-left/-roll/-tremor/-seed describe a hand-held "
-                         "launcher: they need --handheld-launcher")
+            parser.error("--handheld-target-up/-target-left/-roll/-tremor/-seed/-phase and --hand-dwell "
+                         "describe a hand-held launcher: they need --handheld-launcher")
     elif not args.launcher:
         parser.error("--handheld-launcher holds the virtual launcher: it needs --launcher")
     else:
@@ -3250,6 +3435,14 @@ def parse_arguments(argv=None):
                 parser.error(f"--{name.replace('_', '-')} must be in [{low:g}, {high:g}] {unit}")
         if args.handheld_seed is not None and args.handheld_seed < 0:
             parser.error("--handheld-seed must not be negative")
+    if args.handheld_phase is not None:
+        # the phase hold runs between the hand settling and the trigger of a scripted hand-held
+        # launch, and nowhere else: refuse before anything takes off
+        if (args.interactive or not args.balloon_script or args.balloon_motion != "orbit"
+                or not math.isfinite(args.handheld_phase)):
+            parser.error("--handheld-phase needs a hand-held launcher (--handheld-launcher, not "
+                         "--interactive) and a balloon this script orbits (--balloon-motion orbit), "
+                         "and a finite angle in degrees")
     if args.interactive and args.aim_only:
         parser.error("--interactive and --aim-only are mutually exclusive")
     if args.handover_phase is not None:
@@ -3260,6 +3453,10 @@ def parse_arguments(argv=None):
             parser.error("--handover-phase needs an airborne handover (--no-launcher, not "
                          "--interactive) of a balloon this script orbits (--balloon-motion orbit), "
                          "and a finite angle in degrees")
+    if args.tracker_conf is not None and not 1e-4 <= args.tracker_conf < 1.0:
+        parser.error("--tracker-conf must be at least 0.0001 and below 1")
+    if args.hand_dwell is not None and (not math.isfinite(args.hand_dwell) or args.hand_dwell <= 0.0):
+        parser.error("--hand-dwell must be a positive number of seconds")
     if not math.isfinite(args.interactive_timeout) or args.interactive_timeout <= 0:
         parser.error("--interactive-timeout must be finite and positive")
     if not 0 < args.guidance_speed <= 80:

@@ -28,7 +28,7 @@ launch_y: -2.0
 launcher: true
 launcher_release_delay: 0.0   # launch hold, stands in for a latch (default 0 = release at once)
 reference_camera: CineCameraActor_0
-launcher_forward: 8.0
+launcher_forward: 158.0
 launcher_overview: false
 pitch_aim: null
 hfov: 72.0

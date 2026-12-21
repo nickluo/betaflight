@@ -1089,7 +1089,7 @@ class InterceptMissionTest(unittest.TestCase):
             expected["camera"] = {"width_px": 1536, "height_px": 960, "fov_deg": 72.0}
             expected["controller"]["v_des"] = 8.0                 # --guidance-speed, however low
             self.assertEqual(expected["controller"]["v_pn_ref"], 12.0)
-            expected["estimation"].update(freeze_width=True, w_guess=mission.SIM_TARGET_WIDTH_M)
+            # the leso backend uses no width: estimation.* stays the yaml's (2026-12-21)
             expected["leso"].update(debug_topic=mission.SIM_LESO_DEBUG_TOPIC, aim_drop_m=mission.SIM_AIM_DROP_M)
             if not extra.get("launcher", False) and not extra.get("interactive", False):
                 expected["controller"]["standing_start"] = True    # the scripted handover
@@ -1196,13 +1196,16 @@ class InterceptMissionTest(unittest.TestCase):
         self.assertEqual(other["guidance"]["backend"], "imm_ukf")
         self.assertEqual(other["leso"], {"wo": 9.0, "N": 6.0, "aim_drop_m": 0.1})
 
-    def test_simulator_target_width_reaches_every_backend(self):
-        """The simulator's target width does not depend on the guidance backend, and the yaml
-        carries the real machine's (w_guess 0.8): whatever the backend, a simulator flight runs on
-        the simulator's own, frozen there (2026-12-07 review: an imm_ukf run took the real target's
-        width with the width frozen, i.e. a range locked at 0.62 of the truth). The image brake is
-        the yaml's controller.visual_speed_slope, untouched by the mission; its value is the
-        simulator brake, 2000 px*m/s on this camera for this balloon (slope x focal x width)."""
+    def test_simulator_target_width_reaches_the_imm_ukf_backend_alone(self):
+        """The simulator's target width is the imm_ukf backend's range scale, and the yaml carries
+        the real machine's (w_guess 0.8): an imm_ukf simulator flight runs on the simulator's own,
+        frozen there (2026-12-07 review: an imm_ukf run took the real target's width with the width
+        frozen, i.e. a range locked at 0.62 of the truth). The leso backend uses no width
+        (2026-12-21): the mission writes it none, and the yaml's estimation.* comes out as it went
+        in - a flight of that backend is the same whatever the width prior says. The image brake
+        is the yaml's controller.visual_speed_slope, untouched by the mission; for the imm_ukf
+        backend the node turns it into 2000 px*m/s on this camera for this balloon (slope x focal x
+        width)."""
         def parameters(backend):
             return {"guidance": {"backend": backend},
                     "controller": {"visual_speed_slope": 1.5, "visual_speed_gain": 2520.0},
@@ -1222,16 +1225,20 @@ class InterceptMissionTest(unittest.TestCase):
         for backend in ("imm_ukf", "leso"):
             params = parameters(backend)
             mission.apply_interceptor_profile(params, SimpleNamespace(guidance_speed=20.0))
-            self.assertIs(params["estimation"]["freeze_width"], True, backend)
-            self.assertEqual(params["estimation"]["w_guess"], mission.SIM_TARGET_WIDTH_M, backend)
             # the image brake, slope and per-pixel form, is the yaml's
             self.assertEqual(params["controller"]["visual_speed_slope"], 1.5, backend)
             self.assertEqual(params["controller"]["visual_speed_gain"], 2520.0, backend)
-        # --param still has the last word on the width
-        params = parameters("leso")
-        overrides = mission.apply_param_overrides(params, ["estimation.w_guess=1.0"])
-        mission.apply_interceptor_profile(params, SimpleNamespace(guidance_speed=20.0), overrides)
-        self.assertEqual(params["estimation"]["w_guess"], 1.0)
+            if backend == "imm_ukf":
+                self.assertIs(params["estimation"]["freeze_width"], True, backend)
+                self.assertEqual(params["estimation"]["w_guess"], mission.SIM_TARGET_WIDTH_M, backend)
+            else:
+                self.assertEqual(params["estimation"], {"freeze_width": True, "w_guess": 0.8}, backend)
+        # --param still has the last word on the width (both backends: given, it is left in place)
+        for backend in ("imm_ukf", "leso"):
+            params = parameters(backend)
+            overrides = mission.apply_param_overrides(params, ["estimation.w_guess=1.0"])
+            mission.apply_interceptor_profile(params, SimpleNamespace(guidance_speed=20.0), overrides)
+            self.assertEqual(params["estimation"]["w_guess"], 1.0, backend)
 
     def test_start_ros_prepares_the_profiles_in_the_guarded_order(self):
         """What start_ros hands the two nodes (prepare_interceptor_profile / prepare_bridge_profile).
@@ -1283,8 +1290,8 @@ class InterceptMissionTest(unittest.TestCase):
             self.assertEqual(written["leso"], {"wo": 8.0, "aim_drop_m": mission.SIM_AIM_DROP_M,
                                              "debug_topic": mission.SIM_LESO_DEBUG_TOPIC})
             self.assertIs(written["controller"]["standing_start"], False, "a launcher mission never declares it")
-            self.assertEqual(written["estimation"], {"gyro_attitude_during_mission": True,
-                                                   "w_guess": mission.SIM_TARGET_WIDTH_M, "freeze_width": True})
+            self.assertEqual(written["estimation"], {"gyro_attitude_during_mission": True, "w_guess": 0.8},
+                             "the leso backend uses no width: the yaml's estimation as it went in")
             # a scripted handover on the yaml's backend: the standing start is declared
             profile = interceptor_yaml()
             mission.prepare_interceptor_profile(

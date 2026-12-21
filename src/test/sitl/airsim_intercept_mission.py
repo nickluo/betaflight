@@ -143,10 +143,12 @@ SIM_HFOV_DEG = 72.0
 # of the yaml's tuning, and nothing else (user decision 2026-12-14: the mission script does not
 # tune the nodes - drone_interceptor's parameters come from config/relative_imm_ukf_params.yaml
 # and apm_bridge's from parameters/sitl_parameters.yaml; a per-run change goes through --param).
-# The simulator balloon's effective visual width (m): the yaml's w_guess is the real target's
-# (0.8 m) and must not reach a simulator flight. The width prior is FROZEN at it: the monocular
-# w_est converged 0.56..0.81 run to run (3x r_est scale error), which mistimed every range-keyed
-# gate; 1.3 m = bbox width x range / focal measured on a recording (1.26-1.48 m over 6-70 m).
+# The simulator balloon's effective visual width (m), the IMM-UKF's range scale (imm_ukf backend):
+# the yaml's w_guess is the real target's (0.8 m) and must not reach a simulator flight. The width
+# prior is FROZEN at it: the monocular w_est converged 0.56..0.81 run to run (3x r_est scale
+# error), which mistimed every range-keyed gate; 1.3 m = bbox width x range / focal measured on a
+# recording (1.26-1.48 m over 6-70 m). The leso backend uses no width (2026-12-21: its range is
+# the ownship closing speed over the box's optical expansion) and is not written one.
 SIM_TARGET_WIDTH_M = 1.3
 # [LESO backend] Aim this far BELOW the bbox centre (m): the detector locks the balloon's envelope,
 # whose centre sits above the pawn origin the mission scores. Measured mean vertical miss at the
@@ -174,8 +176,8 @@ def apply_interceptor_profile(params, args, overrides=()):
         would take precedence over fov_deg, so they are dropped.
       - imu_bias: zeros (the simulator's IMU is bias-free; the yaml's is the vehicle's calibration).
       - controller.v_des: --guidance-speed.
-      - estimation.w_guess / freeze_width: the simulator balloon's visual width (the yaml's is
-        the real target's).
+      - estimation.w_guess / freeze_width (imm_ukf backend only): the simulator balloon's visual
+        width (the yaml's is the real target's). The leso backend uses no width and keeps the yaml's.
       - leso backend (the yaml's guidance.backend): leso.aim_drop_m and the diagnostics topic.
       - the airborne handover's standing start (controller.standing_start), leso backend only.
     `overrides` are the keys the user set with --param; those always win.
@@ -202,12 +204,15 @@ def apply_interceptor_profile(params, args, overrides=()):
     if "camera.intrinsics" not in overrides:
         params.setdefault("camera", {}).pop("intrinsics", None)
     put("controller", "v_des", args.guidance_speed)
-    put("estimation", "freeze_width", True)
-    put("estimation", "w_guess", SIM_TARGET_WIDTH_M)
-
-    # The leso settings are the yaml's; only the simulator's target and diagnostics are written
-    # here, for the backend the node will run (the yaml's, unless --param changed it).
+    # for the backend the node will run (the yaml's, unless --param changed it)
     leso_run = params.get("guidance", {}).get("backend") == "leso"
+    if not leso_run:
+        # The IMM-UKF's monocular range scale is the simulator balloon's width. The leso backend
+        # uses no width: its range is the ownship closing speed over the box's optical expansion,
+        # so the width prior is left as the yaml's (unread by that backend).
+        put("estimation", "freeze_width", True)
+        put("estimation", "w_guess", SIM_TARGET_WIDTH_M)
+
     if leso_run:
         put("leso", "debug_topic", SIM_LESO_DEBUG_TOPIC)
         put("leso", "aim_drop_m", SIM_AIM_DROP_M)

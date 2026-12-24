@@ -397,6 +397,14 @@ static void customLinkProcessCliRequest(const clFrame_t *frame)
     }
 
     case CL_CLI_CMD_BIND_RX: {
+        // Refused while armed, like SAVE: a receiver leaving its link in
+        // flight is a radio loss, and a host that asks for the bind on every
+        // serial reconnect would turn each reconnect into a failsafe.
+        if (ARMING_FLAG(ARMED)) {
+            static const char armedErr[] = "ARMED";
+            customLinkCliStartBuffered(req.reqId, CL_CLI_STATUS_ERR, armedErr, sizeof(armedErr) - 1);
+            break;
+        }
         // Same engine as the serial CLI "bind_rx": put the receiver (CRSF/
         // SRXL2/SPI) into pairing mode. Bounded, no settings-engine work.
         // Builds without any bind-capable RX provider (e.g. SITL) answer
@@ -878,7 +886,11 @@ bool customLinkHasControl(void)
     return controlActive && FLIGHT_MODE(OFFBOARD_MODE);
 }
 
-void customLinkUpdateRcModes(bool pilotModesValid)
+// rescueSwitchActive is the one-key-return switch as the rest of the firmware
+// sees it (the caller debounces it): while it reads active there is no host
+// authority, neither through the API request nor through the pilot's BOXOFFBOARD
+// switch, so a host stream can never fly the aircraft during a return.
+void customLinkUpdateRcModes(bool pilotModesValid, bool rescueSwitchActive)
 {
     uint32_t pilotModes = 0;
     for (boxId_e mode = BOXANGLE; mode < BOXOFFBOARD; mode++) {
@@ -887,7 +899,7 @@ void customLinkUpdateRcModes(bool pilotModesValid)
         }
     }
     clControlUpdateAuthority(&controlState, pilotModes, pilotModesValid,
-        IS_RC_MODE_ACTIVE(BOXOFFBOARD), IS_RC_MODE_ACTIVE(BOXGPSRESCUE),
+        IS_RC_MODE_ACTIVE(BOXOFFBOARD), rescueSwitchActive,
         IS_RC_MODE_ACTIVE(BOXARM), ARMING_FLAG(ARMED), customLinkIsControlFresh());
 }
 

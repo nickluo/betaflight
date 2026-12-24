@@ -319,7 +319,9 @@ static void updateState(const fdm_packet* pkt)
     virtualBaroSet(pressure, 2500);
 #else
     // Legacy bridges (X-Plane, RealFlight) supply pressure directly in fdm_packet
-    virtualBaroSet((int32_t)pkt->pressure, 2500);
+    if (pkt->pressure >= 0.0) {   // negative is the test-harness no-fix sentinel (see below)
+        virtualBaroSet((int32_t)pkt->pressure, 2500);
+    }
 #endif
     // Reconstruct the body-to-world (NWU) attitude quaternion from the packet.
     // Consumed by the direct-attitude path and by the virtual mag feed, which
@@ -448,9 +450,18 @@ static void updateState(const fdm_packet* pkt)
     // Out-of-range lat/lon is a test-harness sentinel for GPS loss: skip the
     // update so the virtual GPS goes stale. Kept as a range check because
     // -ffast-math folds isnan() to false. Real bridges send valid coordinates.
+    // A negative pressure field is a second sentinel: the receiver keeps
+    // reporting but its solution is invalid (fixValid off / 2D fix). The feed
+    // stays live, so the link never times out, while the fix flag drops at the
+    // GPS task's next tick. The Gazebo bridge does not read that field and real
+    // bridges never send it.
     if (fabs(latitude) <= 90.0 && fabs(longitude) <= 180.0) {
-        setVirtualGPS(correctedLat, correctedLon, altitude, speed, speed3D, course,
-                      pkt->velocity_xyz[1], pkt->velocity_xyz[0], -pkt->velocity_xyz[2]);
+        if (pkt->pressure >= 0.0) {
+            setVirtualGPS(correctedLat, correctedLon, altitude, speed, speed3D, course,
+                          pkt->velocity_xyz[1], pkt->velocity_xyz[0], -pkt->velocity_xyz[2]);
+        } else {
+            setVirtualGPSNoFix();
+        }
     }
 
     if (gpxEnabled) {

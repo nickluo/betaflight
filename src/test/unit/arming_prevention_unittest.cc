@@ -119,6 +119,7 @@ bool gyroCalibDone = false;
 bool simulationHaveRx = false;
 bool mockHostRequested = false;
 bool mockHostControl = false;
+bool mockItermReset = true;
 float mockHostThrottle = 0;
 
 #include "gtest/gtest.h"
@@ -1164,6 +1165,36 @@ TEST_F(OffboardModeTest, HoldModesTakeOverInSameRxCycleAfterApiTakeoff)
     EXPECT_TRUE(FLIGHT_MODE(ALT_HOLD_MODE));
 }
 
+// With the air mode feature off, a throttle stick at minimum means "reset the
+// rate-loop I-term every loop". The stick also sits at minimum for a whole
+// autopilot flight, and the aircraft came home on P and D alone.
+
+TEST_F(OffboardModeTest, AutopilotThrottleKeepsTheItermWithAirModeOff)
+{
+    EXPECT_EQ(0, simulationFeatureFlags & FEATURE_AIRMODE);
+    EXPECT_EQ(1000, rcData[THROTTLE]);     // pilot stick at minimum throughout
+
+    // given
+    mockItermReset = true;
+    ENABLE_FLIGHT_MODE(AUTOPILOT_MODE);
+
+    // when
+    processRx(30000);
+
+    // expect
+    EXPECT_FALSE(mockItermReset);
+
+    // given: back on the pilot's own throttle, stick still at minimum
+    DISABLE_FLIGHT_MODE(AUTOPILOT_MODE);
+    mockItermReset = false;
+
+    // when
+    processRx(40000);
+
+    // expect
+    EXPECT_TRUE(mockItermReset);
+}
+
 TEST_F(OffboardModeTest, RescueAlwaysPreemptsHostInSameRxCycle)
 {
     mode(BOXGPSRESCUE);
@@ -1183,7 +1214,7 @@ extern "C" {
     bool customLinkIsModeRequested(void) { return mockHostRequested; }
     bool customLinkHostArmActive(void) { return false; }
     bool customLinkAngleRequested(void) { return false; }
-    void customLinkUpdateRcModes(bool) {}
+    void customLinkUpdateRcModes(bool, bool) {}
     void sincosf_approx(float x, float *out_s, float *out_c) {
         *out_s = sin_approx(x);
         *out_c = cos_approx(x);
@@ -1260,7 +1291,7 @@ extern "C" {
     int32_t getEstimatedAltitudeCm(void) { return 0; }
     bool gpsIsHealthy(void) { return false; }
     float getCosTiltAngle(void) { return 0.0f; }
-    void pidSetItermReset(bool) {}
+    void pidSetItermReset(bool reset) { mockItermReset = reset; }
     void applyAccelerometerTrimsDelta(rollAndPitchTrims_t*) {}
     bool isFixedWing(void) { return false; }
     void compassStartCalibration(void) {}

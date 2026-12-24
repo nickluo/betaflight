@@ -40,6 +40,8 @@
 #include "fc/rc_modes.h"
 #include "fc/runtime_config.h"
 
+#include "telemetry/custom_link.h"
+
 #include "flight/failsafe.h"
 #include "flight/flight_plan_nav.h"
 
@@ -237,6 +239,17 @@ LOCAL_UNUSED_FUNCTION static uint32_t failsafeFailurePeriodMs(void)
     return failsafeState.rxDataFailurePeriod;
 }
 
+#if ENABLE_RESCUE_PLAN
+// True while a switch-invoked rescue plan is flying and still able to fly.
+static bool rescuePlanInFlight(void)
+{
+    return FLIGHT_MODE(AUTOPILOT_MODE)
+        && flightPlanNavIsRescuePlanActive()
+        && flightPlanNavGetState() != FP_NAV_COMPLETE
+        && flightPlanNavGetState() != FP_NAV_ABORTED;
+}
+#endif
+
 static void failsafeStartProcedure(failsafeProcedure_e procedure)
 {
     switch (procedure) {
@@ -256,7 +269,9 @@ static void failsafeStartProcedure(failsafeProcedure_e procedure)
 #ifdef USE_GPS_RESCUE
         case FAILSAFE_PROCEDURE_GPS_RESCUE:
 #if ENABLE_RESCUE_PLAN
-            if (flightPlanNavStageRescuePlan()) {
+            // (A rescue plan already in flight never gets here: it carries on,
+            // see failsafeUpdateState.)
+            if (flightPlanNavStageRescuePlan(false)) {
                 // core.c engages the executor when it sees FAILSAFE_AUTOPILOT;
                 // the deadline bounds how long we wait for that to happen.
                 ENABLE_FLIGHT_MODE(FAILSAFE_MODE);
@@ -273,6 +288,28 @@ static void failsafeStartProcedure(failsafeProcedure_e procedure)
             break;
 #endif
     }
+}
+
+// True while something other than the pilot's stick sets the collective
+// throttle: the autopilot (a flight plan or rescue), a rescue's fallback
+// descent, or the companion computer. The "throttle low" timer in FAILSAFE_IDLE
+// exists for a pilot who idles the stick on the ground; with the stick parked
+// at minimum for a whole autonomous flight it would otherwise read as "landed".
+static bool throttleOwnedByAutopilot(void)
+{
+#ifdef ENABLE_RESCUE_PLAN
+    if (flightPlanNavIsRescueDescentActive()) {
+        return true;
+    }
+#endif
+    if (FLIGHT_MODE(AUTOPILOT_MODE)) {
+        return true;
+    }
+#ifdef USE_CUSTOM_LINK
+    return customLinkHasControl();
+#else
+    return false;
+#endif
 }
 
 FAST_CODE_NOINLINE void failsafeUpdateState(void)
@@ -314,7 +351,7 @@ FAST_CODE_NOINLINE void failsafeUpdateState(void)
                 // store and use the switch state as it was at the start of the failsafe
                 if (armed) {
                     // Track throttle command below minimum time
-                    if (calculateThrottleStatus() != THROTTLE_LOW) {
+                    if (calculateThrottleStatus() != THROTTLE_LOW || throttleOwnedByAutopilot()) {
                         failsafeState.throttleLowPeriod = millis() + failsafeConfig()->failsafe_throttle_low_delay * MILLIS_PER_TENTH_SECOND;
                     }
                     if (failsafeState.boxFailsafeSwitchWasOn && (failsafeConfig()->failsafe_switch_mode == FAILSAFE_SWITCH_MODE_KILL)) {
@@ -366,6 +403,16 @@ FAST_CODE_NOINLINE void failsafeUpdateState(void)
                     failsafeState.active = true;
                     failsafeState.events++;
 #if ENABLE_FLIGHT_PLAN && !defined(USE_WING)
+#if ENABLE_RESCUE_PLAN
+                    if (rescuePlanInFlight()) {
+                        // The pilot's one-key return outranks the mission rx-loss
+                        // policy: losing the link mid-return must neither land
+                        // the aircraft where it is nor restart the plan.
+                        ENABLE_FLIGHT_MODE(FAILSAFE_MODE);
+                        failsafeState.phase = FAILSAFE_AUTOPILOT;
+                        failsafeState.autopilotEngageDeadline = millis();
+                    } else
+#endif
                     if (FLIGHT_MODE(AUTOPILOT_MODE) && flightPlanNavIsActive()
                         && flightPlanNavGetState() != FP_NAV_COMPLETE
                         && flightPlanNavGetState() != FP_NAV_ABORTED

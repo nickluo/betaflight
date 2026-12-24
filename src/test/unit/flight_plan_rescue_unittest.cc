@@ -17,7 +17,7 @@
 
 // Flag-on companion to flight_plan_nav_unittest.cc: ENABLE_RESCUE_PLAN=1,
 // exercising the failsafe rescue mission synthesised by
-// flightPlanNavStageRescuePlan(). flight_plan_nav_unittest.cc stays the
+// flightPlanNavStageRescuePlan(false). flight_plan_nav_unittest.cc stays the
 // flag-off regression guard and is not touched by this binary.
 
 #include <stdint.h>
@@ -99,6 +99,7 @@ flightLogDisarmReason_e g_lastDisarmReason;
 bool g_altitudeArrivalRequired;
 float g_yawRateLimitDps;
 
+float g_stubAltitudeCm;      // estimator altitude (cm, zero at arming)
 float g_stubMaxAltitudeCm;
 bool g_stubHeadingValid;
 int g_pitchForwardCalls;
@@ -174,7 +175,7 @@ bool positionEstimatorGetGpsOrigin(gpsLocation_t *out)
 
 float positionEstimatorGetAltitudeCm(void)
 {
-    return 0.0f;
+    return g_stubAltitudeCm;
 }
 
 const positionEstimate3d_t *positionEstimatorGetEstimate(void)
@@ -276,6 +277,7 @@ protected:
         memset(&g_stubEstimate, 0, sizeof(g_stubEstimate));
         g_stubValidXY = true;
         g_stubBelowLandingAltitude = true;
+        g_stubAltitudeCm = 0.0f;
         g_altitudeArrivalRequired = false;
         g_disarmCalls = 0;
         g_yawRateLimitDps = -1.0f;
@@ -325,6 +327,13 @@ protected:
         cfg->landingDescentRate = 50;      // 0.5 m/s
         cfg->landingDetectionTime = 10;    // 1 s
         cfg->landingVelocityThreshold = 50; // 0.5 m/s
+        cfg->navCornerSpeed = 220;
+        cfg->navCornerDeltaV = 440;
+        cfg->navDecel = 250;
+        cfg->navAccel = 250;
+        cfg->navCarrotLeadTime = 12;
+        cfg->navCarrotLeadMax = 2500;
+        cfg->navPreturnDist = 1500;
 
         flightPlanNavInit();
     }
@@ -334,6 +343,11 @@ protected:
     }
 
     static int32_t metresToLonUnits(float metres)
+    {
+        return (int32_t)((metres / 111319.49f) * 1.0e7f);
+    }
+
+    static int32_t metresToLatUnits(float metres)
     {
         return (int32_t)((metres / 111319.49f) * 1.0e7f);
     }
@@ -369,7 +383,7 @@ TEST_F(FlightPlanRescueTest, StageThenEngageDispatchesRescuePlan)
     // A PG waypoint at a wildly different place/altitude: must never be flown.
     addWaypoint(500000, 500000, 99999, WAYPOINT_TYPE_FLYOVER);
 
-    ASSERT_TRUE(flightPlanNavStageRescuePlan());
+    ASSERT_TRUE(flightPlanNavStageRescuePlan(false));
     flightPlanNavEngage();
 
     EXPECT_TRUE(flightPlanNavIsInjectedPlanActive());
@@ -378,8 +392,9 @@ TEST_F(FlightPlanRescueTest, StageThenEngageDispatchesRescuePlan)
     EXPECT_EQ(flightPlanNavGetState(), FP_NAV_TARGETING);
 
     ASSERT_TRUE(g_lastTarget.valid);
-    // Rescue wp0: HOLD at the current GPS position (30 m east of home/origin).
-    EXPECT_NEAR(g_lastTarget.targetEfM.x, 30.0f, 0.1f);
+    // Rescue wp0: the climb-hold at the estimator's position (the GPS sample
+    // sits 30 m east of it here; the hold does not follow one sample).
+    EXPECT_NEAR(g_lastTarget.targetEfM.x, 0.0f, 0.1f);
     EXPECT_NEAR(g_lastTarget.targetEfM.y, 0.0f, 0.1f);
     EXPECT_NEAR(g_lastTarget.targetEfM.z, kDefaultReturnAltM, 0.1f);
 }
@@ -387,13 +402,13 @@ TEST_F(FlightPlanRescueTest, StageThenEngageDispatchesRescuePlan)
 TEST_F(FlightPlanRescueTest, StageFailsWithoutHomeFix)
 {
     stateFlags &= ~GPS_FIX_HOME;
-    EXPECT_FALSE(flightPlanNavStageRescuePlan());
+    EXPECT_FALSE(flightPlanNavStageRescuePlan(false));
 }
 
 TEST_F(FlightPlanRescueTest, StageFailsWithoutGpsFix)
 {
     stateFlags &= ~GPS_FIX;
-    EXPECT_FALSE(flightPlanNavStageRescuePlan());
+    EXPECT_FALSE(flightPlanNavStageRescuePlan(false));
 }
 
 // --- Return-altitude computation ---
@@ -402,17 +417,16 @@ TEST_F(FlightPlanRescueTest, ReturnAltPerMode)
 {
     // FIXED: home (100 m) + returnAltitudeM (30 m) = 130 m.
     gpsRescueConfigMutable()->altitudeMode = GPS_RESCUE_ALT_MODE_FIXED;
-    ASSERT_TRUE(flightPlanNavStageRescuePlan());
+    ASSERT_TRUE(flightPlanNavStageRescuePlan(false));
     flightPlanNavEngage();
     EXPECT_NEAR(g_lastTarget.targetEfM.z, 30.0f, 0.01f);
     flightPlanNavDisengage();
 
-    // CURRENT: current + initialClimbM. In the estimator's feedback frame the
-    // target is 10 m above the current reading (the stub reads 0 while GPS
-    // says 110 m AMSL — zBias reconciles the frames at engage).
+    // CURRENT: current + initialClimbM. In the estimator's frame the target
+    // is 10 m above the current reading (0 here; what GPS says is beside the point).
     gpsRescueConfigMutable()->altitudeMode = GPS_RESCUE_ALT_MODE_CURRENT;
     gpsSol.llh.altCm = 11000;
-    ASSERT_TRUE(flightPlanNavStageRescuePlan());
+    ASSERT_TRUE(flightPlanNavStageRescuePlan(false));
     flightPlanNavEngage();
     EXPECT_NEAR(g_lastTarget.targetEfM.z, 10.0f, 0.01f);
     flightPlanNavDisengage();
@@ -421,19 +435,20 @@ TEST_F(FlightPlanRescueTest, ReturnAltPerMode)
     gpsRescueConfigMutable()->altitudeMode = GPS_RESCUE_ALT_MODE_MAX;
     gpsSol.llh.altCm = 10000;
     g_stubMaxAltitudeCm = 4500;
-    ASSERT_TRUE(flightPlanNavStageRescuePlan());
+    ASSERT_TRUE(flightPlanNavStageRescuePlan(false));
     flightPlanNavEngage();
     EXPECT_NEAR(g_lastTarget.targetEfM.z, 55.0f, 0.01f);
     flightPlanNavDisengage();
 
-    // Floored at current altitude: FIXED computes 130 m but current is 140 m,
-    // so the plan returns at the current altitude — which in the estimator
-    // frame is its own reading at engage (0 here).
+    // Floored at current altitude: FIXED computes 130 m but the aircraft is
+    // at 140 m (the estimator's reading - the return altitude lives in that
+    // frame), so the plan returns at the current altitude.
     gpsRescueConfigMutable()->altitudeMode = GPS_RESCUE_ALT_MODE_FIXED;
-    gpsSol.llh.altCm = 14000;
-    ASSERT_TRUE(flightPlanNavStageRescuePlan());
+    gpsRescueConfigMutable()->returnAltitudeM = 130;
+    g_stubAltitudeCm = 14000.0f;
+    ASSERT_TRUE(flightPlanNavStageRescuePlan(false));
     flightPlanNavEngage();
-    EXPECT_NEAR(g_lastTarget.targetEfM.z, 0.0f, 0.01f);
+    EXPECT_NEAR(g_lastTarget.targetEfM.z, 140.0f, 0.01f);
 }
 
 TEST_F(FlightPlanRescueTest, CloseRangeReturnAltitudeUsesModestHeadroom)
@@ -443,7 +458,7 @@ TEST_F(FlightPlanRescueTest, CloseRangeReturnAltitudeUsesModestHeadroom)
     GPS_distanceToHome = 10;
     gpsRescueConfigMutable()->initialClimbM = 2;
 
-    ASSERT_TRUE(flightPlanNavStageRescuePlan());
+    ASSERT_TRUE(flightPlanNavStageRescuePlan(false));
     flightPlanNavEngage();
 
     EXPECT_NEAR(g_lastTarget.targetEfM.z, 7.5f, 0.01f);
@@ -459,7 +474,7 @@ TEST_F(FlightPlanRescueTest, StageWhileActiveInjectsImmediately)
     ASSERT_FALSE(flightPlanNavIsInjectedPlanActive());
     const int callsBefore = g_setTargetCalls;
 
-    ASSERT_TRUE(flightPlanNavStageRescuePlan());
+    ASSERT_TRUE(flightPlanNavStageRescuePlan(false));
 
     EXPECT_TRUE(flightPlanNavIsInjectedPlanActive());
     EXPECT_TRUE(flightPlanNavIsRescuePlanActive());
@@ -467,21 +482,21 @@ TEST_F(FlightPlanRescueTest, StageWhileActiveInjectsImmediately)
     EXPECT_EQ(flightPlanNavGetState(), FP_NAV_TARGETING);
     EXPECT_EQ(g_setTargetCalls, callsBefore + 1);
     ASSERT_TRUE(g_lastTarget.valid);
-    EXPECT_NEAR(g_lastTarget.targetEfM.x, 30.0f, 0.1f); // rescue wp0, not the PG leg
+    EXPECT_NEAR(g_lastTarget.targetEfM.x, 0.0f, 0.1f); // rescue wp0 (estimator position), not the PG leg
 }
 
 // --- Climb-leg altitude gate ---
 
 TEST_F(FlightPlanRescueTest, ClimbLegAltitudeGated)
 {
-    ASSERT_TRUE(flightPlanNavStageRescuePlan());
+    ASSERT_TRUE(flightPlanNavStageRescuePlan(false));
     flightPlanNavEngage();
 
     ASSERT_EQ(flightPlanNavGetState(), FP_NAV_TARGETING);
     EXPECT_TRUE(g_altitudeArrivalRequired);
     ASSERT_TRUE(g_lastTarget.valid);
     // The climb leg targets the current position, not home.
-    EXPECT_NEAR(g_lastTarget.targetEfM.x, 30.0f, 0.1f);
+    EXPECT_NEAR(g_lastTarget.targetEfM.x, 0.0f, 0.1f);
     EXPECT_NEAR(g_lastTarget.targetEfM.y, 0.0f, 0.1f);
 }
 
@@ -489,7 +504,7 @@ TEST_F(FlightPlanRescueTest, ClimbLegAltitudeGated)
 
 TEST_F(FlightPlanRescueTest, HeadingGateHoldsAndRecovers)
 {
-    ASSERT_TRUE(flightPlanNavStageRescuePlan());
+    ASSERT_TRUE(flightPlanNavStageRescuePlan(false));
     flightPlanNavEngage();
     ASSERT_EQ(flightPlanNavGetCurrentIndex(), 0);
     const int callsAtWp0 = g_setTargetCalls;
@@ -517,7 +532,7 @@ TEST_F(FlightPlanRescueTest, HeadingGateHoldsAndRecovers)
 TEST_F(FlightPlanRescueTest, HeadingGateTimesOutToAbort)
 {
     g_stubMicros = 1'000'000;
-    ASSERT_TRUE(flightPlanNavStageRescuePlan());
+    ASSERT_TRUE(flightPlanNavStageRescuePlan(false));
     flightPlanNavEngage();
 
     g_stubHeadingValid = false;
@@ -536,7 +551,7 @@ TEST_F(FlightPlanRescueTest, HeadingGateTimesOutToAbort)
 
 TEST_F(FlightPlanRescueTest, HoverGateHoldsUntilBrakeSettles)
 {
-    ASSERT_TRUE(flightPlanNavStageRescuePlan());
+    ASSERT_TRUE(flightPlanNavStageRescuePlan(false));
     flightPlanNavEngage();
     ASSERT_EQ(flightPlanNavGetCurrentIndex(), 0);
     const int callsAtWp0 = g_setTargetCalls;
@@ -572,7 +587,7 @@ TEST_F(FlightPlanRescueTest, HoverGateHoldsUntilBrakeSettles)
 TEST_F(FlightPlanRescueTest, HoverGateTimesOutAndReturnsAnyway)
 {
     g_stubMicros = 1'000'000;
-    ASSERT_TRUE(flightPlanNavStageRescuePlan());
+    ASSERT_TRUE(flightPlanNavStageRescuePlan(false));
     flightPlanNavEngage();
 
     g_stubEstimate.velocity.x = 1700.0f;
@@ -590,7 +605,7 @@ TEST_F(FlightPlanRescueTest, HoverGateTimesOutAndReturnsAnyway)
 
 TEST_F(FlightPlanRescueTest, HoverGateSkippedWhenAlreadySettled)
 {
-    ASSERT_TRUE(flightPlanNavStageRescuePlan());
+    ASSERT_TRUE(flightPlanNavStageRescuePlan(false));
     flightPlanNavEngage();
 
     // Rescued from a hover (the common low-speed case): arrival advances
@@ -606,7 +621,7 @@ TEST_F(FlightPlanRescueTest, DisengageDuringHeadingHoldReleasesPitch)
 {
     addWaypoint(200000, 0, 15000, WAYPOINT_TYPE_FLYOVER); // PG mission for the re-engage check
 
-    ASSERT_TRUE(flightPlanNavStageRescuePlan());
+    ASSERT_TRUE(flightPlanNavStageRescuePlan(false));
     flightPlanNavEngage();
 
     g_stubHeadingValid = false;
@@ -628,7 +643,7 @@ TEST_F(FlightPlanRescueTest, DisengageDuringHeadingHoldReleasesPitch)
 
 TEST_F(FlightPlanRescueTest, FullRescueRunToLanding)
 {
-    ASSERT_TRUE(flightPlanNavStageRescuePlan());
+    ASSERT_TRUE(flightPlanNavStageRescuePlan(false));
     flightPlanNavEngage();
     ASSERT_EQ(flightPlanNavGetCurrentIndex(), 0);
 
@@ -672,7 +687,7 @@ TEST_F(FlightPlanRescueTest, FullRescueRunToLanding)
 
 TEST_F(FlightPlanRescueTest, RescueVerticalRateFollowsLandingProfile)
 {
-    ASSERT_TRUE(flightPlanNavStageRescuePlan());
+    ASSERT_TRUE(flightPlanNavStageRescuePlan(false));
     flightPlanNavEngage();
 
     // Climb/return legs: the alt-hold coupling caps at ascendRate.
@@ -700,7 +715,7 @@ TEST_F(FlightPlanRescueTest, RescueVerticalRateFollowsLandingProfile)
 
 TEST_F(FlightPlanRescueTest, LandingCruiseSpeedProfiledByAltitude)
 {
-    ASSERT_TRUE(flightPlanNavStageRescuePlan());
+    ASSERT_TRUE(flightPlanNavStageRescuePlan(false));
     flightPlanNavEngage();
 
     triggerReached();
@@ -721,7 +736,7 @@ TEST_F(FlightPlanRescueTest, LandingCruiseSpeedProfiledByAltitude)
 
 TEST_F(FlightPlanRescueTest, LandingCruiseStartsSlowBelowReturnAltitude)
 {
-    ASSERT_TRUE(flightPlanNavStageRescuePlan());
+    ASSERT_TRUE(flightPlanNavStageRescuePlan(false));
     flightPlanNavEngage();
 
     triggerReached();
@@ -741,7 +756,7 @@ TEST_F(FlightPlanRescueTest, LandingCruiseStartsSlowBelowReturnAltitude)
 TEST_F(FlightPlanRescueTest, FastDescentBrakingAboveLandingAltitudeDoesNotDisarm)
 {
     gpsRescueConfigMutable()->returnAltitudeM = 8;
-    ASSERT_TRUE(flightPlanNavStageRescuePlan());
+    ASSERT_TRUE(flightPlanNavStageRescuePlan(false));
     flightPlanNavEngage();
     triggerReached();
     g_stubMicros += 100'000;
@@ -786,7 +801,7 @@ TEST_F(FlightPlanRescueTest, FastDescentBrakingAboveLandingAltitudeDoesNotDisarm
 
 TEST_F(FlightPlanRescueTest, TransientXyInvalidityDoesNotAbort)
 {
-    ASSERT_TRUE(flightPlanNavStageRescuePlan());
+    ASSERT_TRUE(flightPlanNavStageRescuePlan(false));
     flightPlanNavEngage();
     ASSERT_EQ(flightPlanNavGetState(), FP_NAV_TARGETING);
 
@@ -820,7 +835,7 @@ TEST_F(FlightPlanRescueTest, TransientXyInvalidityDoesNotAbort)
 
 TEST_F(FlightPlanRescueTest, SustainedXyInvalidityAbortsAfterGrace)
 {
-    ASSERT_TRUE(flightPlanNavStageRescuePlan());
+    ASSERT_TRUE(flightPlanNavStageRescuePlan(false));
     flightPlanNavEngage();
     ASSERT_EQ(flightPlanNavGetState(), FP_NAV_TARGETING);
 
@@ -888,6 +903,268 @@ TEST_F(FlightPlanRescueTest, RescueDescentStopAboveLandingAltitudeDoesNotDisarm)
         flightPlanNavRescueDescent(true, g_stubMicros);
     }
     EXPECT_EQ(g_disarmCalls, 0);
+}
+
+// --- Leading hold: estimator position, rides while fast, settles ----------
+
+TEST_F(FlightPlanRescueTest, LeadHoldTargetsEstimatorPositionNotGpsSample)
+{
+    // The staging sample is far off (multipath, or the first fix after an
+    // outage); the estimator, fed by velocity too, is not.
+    gpsSol.llh.lon = metresToLonUnits(300.0f);
+    gpsSol.llh.lat = metresToLatUnits(200.0f);
+    g_stubEstimate.position.v[ENU_E] = 1200.0f;
+    g_stubEstimate.position.v[ENU_N] = -300.0f;
+
+    ASSERT_TRUE(flightPlanNavStageRescuePlan(false));
+    flightPlanNavEngage();
+
+    ASSERT_TRUE(g_lastTarget.valid);
+    EXPECT_NEAR(g_lastTarget.targetEfM.x, 12.0f, 0.1f);
+    EXPECT_NEAR(g_lastTarget.targetEfM.y, -3.0f, 0.1f);
+}
+
+TEST_F(FlightPlanRescueTest, LeadHoldRidesWithAircraftWhileFast)
+{
+    ASSERT_TRUE(flightPlanNavStageRescuePlan(false));
+    flightPlanNavEngage();
+
+    // Well past the settle window and still carrying engage-time speed: the
+    // hold rides along (brake where it stops), keeping the return altitude.
+    g_stubMicros = 2'000'000;
+    g_stubEstimate.position.v[ENU_E] = 2500.0f;
+    g_stubEstimate.position.v[ENU_N] = -800.0f;
+    g_stubEstimate.velocity.v[ENU_E] = 2000.0f;   // 20 m/s
+    flightPlanNavUpdate(g_stubMicros);
+
+    ASSERT_TRUE(g_lastTarget.valid);
+    EXPECT_NEAR(g_lastTarget.targetEfM.x, 25.0f, 0.1f);
+    EXPECT_NEAR(g_lastTarget.targetEfM.y, -8.0f, 0.1f);
+    EXPECT_NEAR(g_lastTarget.targetEfM.z, kDefaultReturnAltM, 0.1f);
+    EXPECT_EQ(flightPlanNavGetCurrentIndex(), 0);   // not "reached" at speed
+}
+
+TEST_F(FlightPlanRescueTest, LeadHoldFreezesOnceSlowAndSettled)
+{
+    ASSERT_TRUE(flightPlanNavStageRescuePlan(false));
+    flightPlanNavEngage();
+
+    // Slow from the start: the target follows for the settle window only.
+    g_stubEstimate.position.v[ENU_E] = 500.0f;      // 5 m east
+    g_stubMicros = 500'000;                         // inside the 1 s settle
+    flightPlanNavUpdate(g_stubMicros);
+    ASSERT_TRUE(g_lastTarget.valid);
+    EXPECT_NEAR(g_lastTarget.targetEfM.x, 5.0f, 0.1f);
+
+    g_stubEstimate.position.v[ENU_E] = 900.0f;      // drifting on
+    g_stubMicros = 2'000'000;                       // settled and slow: frozen
+    flightPlanNavUpdate(g_stubMicros);
+    EXPECT_NEAR(g_lastTarget.targetEfM.x, 5.0f, 0.1f);
+    EXPECT_NEAR(g_lastTarget.targetEfM.y, 0.0f, 0.1f);
+}
+
+TEST_F(FlightPlanRescueTest, LeadHoldCompletesOnlyOnceSlow)
+{
+    ASSERT_TRUE(flightPlanNavStageRescuePlan(false));
+    flightPlanNavEngage();
+    // "Within the hold radius" is meaningless while the target rides along.
+    EXPECT_NEAR(g_lastTarget.completionSpeedMps, 1.5f, 0.01f);   // the hover gate
+    EXPECT_TRUE(g_altitudeArrivalRequired);
+}
+
+// --- Return altitude in the estimator's frame --------------------------------
+
+TEST_F(FlightPlanRescueTest, ReturnAltitudeIgnoresGpsAltitudeSample)
+{
+    gpsRescueConfigMutable()->altitudeMode = GPS_RESCUE_ALT_MODE_FIXED;
+    g_stubAltitudeCm = 2000.0f;      // 20 m above arming
+
+    gpsSol.llh.altCm = 3000.0f;      // sample 70 m low
+    ASSERT_TRUE(flightPlanNavStageRescuePlan(false));
+    flightPlanNavEngage();
+    EXPECT_NEAR(g_lastTarget.targetEfM.z, 30.0f, 0.01f);
+    flightPlanNavDisengage();
+
+    gpsSol.llh.altCm = 90000.0f;     // sample 80 m high
+    ASSERT_TRUE(flightPlanNavStageRescuePlan(false));
+    flightPlanNavEngage();
+    EXPECT_NEAR(g_lastTarget.targetEfM.z, 30.0f, 0.01f);
+}
+
+TEST_F(FlightPlanRescueTest, MaxAltitudeModeIgnoresGpsAltitudeSample)
+{
+    gpsRescueConfigMutable()->altitudeMode = GPS_RESCUE_ALT_MODE_MAX;
+    g_stubMaxAltitudeCm = 4500.0f;   // the peak, in the estimator frame
+    g_stubAltitudeCm = 1000.0f;      // engaged 35 m below it
+    gpsSol.llh.altCm = 25000.0f;     // an unrelated sample
+
+    ASSERT_TRUE(flightPlanNavStageRescuePlan(false));
+    flightPlanNavEngage();
+
+    // Peak + climb: neither the sample nor the height lost since the peak.
+    EXPECT_NEAR(g_lastTarget.targetEfM.z, 55.0f, 0.01f);
+}
+
+TEST_F(FlightPlanRescueTest, StagedPlanKeepsTheFrameItWasBuiltIn)
+{
+    // Staged on one sample, engaged later on another: the plan was built in
+    // the estimator frame and must not move when the sample does.
+    ASSERT_TRUE(flightPlanNavStageRescuePlan(false));
+    gpsSol.llh.altCm = 20000.0f;
+    flightPlanNavEngage();
+
+    EXPECT_NEAR(g_lastTarget.targetEfM.z, kDefaultReturnAltM, 0.01f);
+}
+
+TEST_F(FlightPlanRescueTest, ReplaceInFlightRecapturesAltitudeFrame)
+{
+    // A waypoint mission engaged when GPS read 100 m AMSL; the rescue replaces
+    // it after the receiver's idea of MSL moved 100 m.
+    addWaypoint(200000, 0, 15000, WAYPOINT_TYPE_FLYOVER);
+    flightPlanNavEngage();
+    ASSERT_FALSE(flightPlanNavIsRescuePlanActive());
+
+    gpsSol.llh.altCm = 20000.0f;
+    ASSERT_TRUE(flightPlanNavStageRescuePlan(false));
+
+    EXPECT_TRUE(flightPlanNavIsRescuePlanActive());
+    EXPECT_EQ(flightPlanNavGetCurrentIndex(), 0);
+    ASSERT_TRUE(g_lastTarget.valid);
+    EXPECT_NEAR(g_lastTarget.targetEfM.z, kDefaultReturnAltM, 0.01f);
+}
+
+// The estimator re-captures its horizontal origin wherever the aircraft is
+// whenever horizontal fusion restarts - the instant a GPS outage ends. A plan
+// staged just before that must keep its return altitude.
+
+TEST_F(FlightPlanRescueTest, ReturnAltitudeIgnoresGpsOriginRecapture)
+{
+    // 10 m up (estimator frame); home at 100 m MSL; GPS agrees (110 m MSL).
+    g_stubAltitudeCm = 1000.0f;
+    gpsSol.llh.altCm = 11000;
+    ASSERT_TRUE(flightPlanNavStageRescuePlan(false));
+
+    // Before the plan is engaged, the estimator re-origins at the aircraft:
+    // the origin's altitude is now the aircraft's own (110 m MSL) and its
+    // position has moved with it.
+    g_stubGpsOrigin.altCm = 11000;
+    g_stubGpsOrigin.lat = gpsSol.llh.lat;
+    g_stubGpsOrigin.lon = gpsSol.llh.lon;
+    flightPlanNavEngage();
+
+    ASSERT_TRUE(g_lastTarget.valid);
+    // 10 m above the arming point (the estimator's zero), not 10 m below the
+    // re-captured origin's idea of MSL.
+    EXPECT_NEAR(g_lastTarget.targetEfM.z, 10.0f, 0.01f);
+}
+
+TEST_F(FlightPlanRescueTest, ReturnAltitudeSurvivesOriginRecaptureInFlight)
+{
+    g_stubAltitudeCm = 1000.0f;
+    gpsSol.llh.altCm = 11000;
+    ASSERT_TRUE(flightPlanNavStageRescuePlan(false));
+    flightPlanNavEngage();
+    ASSERT_TRUE(g_lastTarget.valid);
+    EXPECT_NEAR(g_lastTarget.targetEfM.z, 10.0f, 0.01f);
+
+    // Horizontal fusion restarts under the flying plan: the origin moves and
+    // the position controller wipes the nav target, which is re-dispatched.
+    g_stubGpsOrigin.altCm = 40000;
+    positionNavClearTarget();
+    g_stubMicros += 100'000;
+    flightPlanNavUpdate(g_stubMicros);
+
+    ASSERT_TRUE(g_lastTarget.valid);
+    EXPECT_NEAR(g_lastTarget.targetEfM.z, 10.0f, 0.01f);
+}
+
+// --- Resume: carry on home ----------------------------------------------------
+
+TEST_F(FlightPlanRescueTest, ResumePlanHeadsHomeWithoutLeadingHold)
+{
+    ASSERT_TRUE(flightPlanNavStageRescuePlan(true));
+    flightPlanNavEngage();
+
+    EXPECT_TRUE(flightPlanNavIsRescuePlanActive());
+    EXPECT_EQ(flightPlanNavGetCurrentIndex(), 0);
+    ASSERT_TRUE(g_lastTarget.valid);
+    // Waypoint 0 is the fly-home leg itself: home, flown as a carrot leg.
+    EXPECT_NEAR(g_lastTarget.targetEfM.x, 0.0f, 0.1f);
+    EXPECT_NEAR(g_lastTarget.targetEfM.y, 0.0f, 0.1f);
+    EXPECT_LT(g_lastTarget.acceptanceRadiusM, 0.0f);
+    EXPECT_EQ(g_lastTarget.callback, nullptr);
+    EXPECT_NEAR(g_lastTarget.cruiseSpeedMps, 7.5f, 0.01f);
+}
+
+TEST_F(FlightPlanRescueTest, ResumePlanHandsOverToLandingWithoutHoverGate)
+{
+    ASSERT_TRUE(flightPlanNavStageRescuePlan(true));
+    flightPlanNavEngage();
+
+    // Over home at cruise speed. The full plan would park here first (hover
+    // gate on the climb-hold); a resumed plan has no hold to wait at.
+    g_stubEstimate.velocity.v[ENU_E] = 1700.0f;
+    g_stubMicros = 100'000;
+    flightPlanNavUpdate(g_stubMicros);
+
+    EXPECT_EQ(flightPlanNavGetCurrentIndex(), 1);
+    EXPECT_EQ(flightPlanNavGetState(), FP_NAV_TARGETING);
+
+    // The LAND waypoint is reached: the descent starts.
+    triggerReached();
+    EXPECT_EQ(flightPlanNavGetState(), FP_NAV_LANDING);
+}
+
+TEST_F(FlightPlanRescueTest, ResumePlanRegainsAltitudeAlongTheWay)
+{
+    // 500 m north of home, 10 m up after the dropout, returning to 30 m.
+    gpsRescueConfigMutable()->altitudeMode = GPS_RESCUE_ALT_MODE_FIXED;
+    g_stubAltitudeCm = 1000.0f;
+    g_stubEstimate.position.v[ENU_U] = 1000.0f;
+    g_stubEstimate.position.v[ENU_N] = 50000.0f;
+
+    ASSERT_TRUE(flightPlanNavStageRescuePlan(true));
+    flightPlanNavEngage();
+    g_stubMicros = 100'000;
+    flightPlanNavUpdate(g_stubMicros);
+    ASSERT_TRUE(g_lastTarget.valid);
+    // Setting out: no climb on the spot, the carrot sits at the current altitude.
+    EXPECT_NEAR(g_lastTarget.targetEfM.z, 10.0f, 0.5f);
+
+    // 0.12 m of climb per metre flown since the resume.
+    g_stubMicros += 100'000;
+    flightPlanNavUpdate(g_stubMicros);        // anchors the leg on the craft
+    g_stubEstimate.position.v[ENU_N] = 40000.0f;   // 100 m flown
+    g_stubMicros += 100'000;
+    flightPlanNavUpdate(g_stubMicros);
+    ASSERT_TRUE(g_lastTarget.valid);
+    EXPECT_NEAR(g_lastTarget.targetEfM.z, 22.0f, 0.6f);
+
+    // Past 167 m flown the ramp reaches the return altitude and stays there:
+    // nearer home it does not come back down.
+    g_stubEstimate.position.v[ENU_N] = 5000.0f;    // 495 m flown, 5 m left
+    g_stubMicros += 100'000;
+    flightPlanNavUpdate(g_stubMicros);
+    ASSERT_TRUE(g_lastTarget.valid);
+    EXPECT_NEAR(g_lastTarget.targetEfM.z, 30.0f, 0.1f);
+}
+
+TEST_F(FlightPlanRescueTest, ResumeRampNeverLowersTheTarget)
+{
+    // Engaged higher than the ramp has "earned" (28 m up, just setting out):
+    // the ramp only lifts the carrot, it never pulls it below the aircraft.
+    gpsRescueConfigMutable()->altitudeMode = GPS_RESCUE_ALT_MODE_FIXED;
+    g_stubAltitudeCm = 2800.0f;
+    g_stubEstimate.position.v[ENU_U] = 2800.0f;
+    g_stubEstimate.position.v[ENU_N] = 50000.0f;
+
+    ASSERT_TRUE(flightPlanNavStageRescuePlan(true));
+    flightPlanNavEngage();
+    g_stubMicros = 100'000;
+    flightPlanNavUpdate(g_stubMicros);
+
+    ASSERT_TRUE(g_lastTarget.valid);
+    EXPECT_NEAR(g_lastTarget.targetEfM.z, 28.0f, 0.1f);
 }
 
 // --- No staging ---

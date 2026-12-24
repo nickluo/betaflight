@@ -82,19 +82,36 @@ class RcFeed(threading.Thread):
         self.streaming = True
         self.running = True
         self.t0 = time.monotonic()
+        self.overrides = {}   # index -> (value, monotonic deadline): short channel dropouts
+        self.sent_frames = 0
 
     def set(self, index, value):
         self.channels[index] = value
 
+    def hold(self, index, value, seconds):
+        """Force one channel to a value for the next `seconds`, whatever set() says -
+        a switch contact dropout of a known length, counted in whole frames."""
+        self.overrides[index] = (value, time.monotonic() + seconds)
+
     def run(self):
         while self.running:
             if self.streaming:
-                pkt = struct.pack("<d16H", time.monotonic() - self.t0, *self.channels)
+                now = time.monotonic()
+                channels = list(self.channels)
+                for index in [i for i, (_, until) in self.overrides.items() if until <= now]:
+                    del self.overrides[index]
+                for index, (value, _) in self.overrides.items():
+                    channels[index] = value
+                pkt = struct.pack("<d16H", now - self.t0, *channels)
                 self.sock.sendto(pkt, ("127.0.0.1", RC_PORT))
+                self.sent_frames += 1
             time.sleep(0.02)
 
     def stop_stream(self):
         self.streaming = False
+
+    def resume_stream(self):
+        self.streaming = True
 
     def shutdown(self):
         self.running = False
@@ -187,6 +204,7 @@ class MotorFeed(threading.Thread):
         self.sock.settimeout(0.2)
         self.motors = [0.0, 0.0, 0.0, 0.0]
         self.running = True
+        self.history = []       # (monotonic t, m0..m3) of every packet: short transients a 10 Hz sampler misses
 
     def run(self):
         while self.running:
@@ -194,6 +212,8 @@ class MotorFeed(threading.Thread):
                 data, _ = self.sock.recvfrom(64)
                 if len(data) >= 16:
                     self.motors = list(struct.unpack("<4f", data[:16]))
+                    self.history.append((time.monotonic(), *self.motors))
+                    del self.history[:-6000]
             except socket.timeout:
                 pass
             except OSError:
@@ -371,6 +391,13 @@ class FdmFeed(threading.Thread):
         self.sid = uuid.uuid4().hex[:8]  # telemetry session id: lets visualisers detect restarts
         self.running = True
         self.gps_valid = True     # False emits out-of-range lat/lon: the FC's GPS goes dark
+        # Fault-injection hooks (defaults are "healthy"): a reported position offset is a GPS
+        # outlier; gps_fix_valid False sends the no-fix pressure sentinel (sitl.c): the feed
+        # stays live while the fix flag drops, as with a receiver whose solution goes invalid.
+        # (east, north, up) metres added to the reported solution. The up part also moves the
+        # simulator's barometer: it derives pressure from the same feed field.
+        self.gps_offset_m = (0.0, 0.0, 0.0)
+        self.gps_fix_valid = True
         self.history = []         # (t, east, north, up, ve, vn, vu, heading_deg) at ~10 Hz
         self._hist_lock = threading.Lock()
         self._hist_decim = 0
@@ -440,6 +467,13 @@ class FdmFeed(threading.Thread):
 
             lat_true = HOME_LAT + self.model.pos[1] / M_PER_DEG
             lon_true = HOME_LON + self.model.pos[0] / (M_PER_DEG * math.cos(math.radians(HOME_LAT)))
+            alt_true = HOME_ALT_M + self.model.pos[2]
+
+            # what the receiver reports: truth plus whatever fault is being injected
+            east_m, north_m, up_m = self.gps_offset_m
+            lat_rep = HOME_LAT + (self.model.pos[1] + north_m) / M_PER_DEG
+            lon_rep = HOME_LON + (self.model.pos[0] + east_m) / (M_PER_DEG * math.cos(math.radians(HOME_LAT)))
+            alt_rep = HOME_ALT_M + self.model.pos[2] + up_m
 
             if TELEMETRY_PORT:
                 try:
@@ -490,8 +524,8 @@ class FdmFeed(threading.Thread):
             # Out-of-range lat/lon = GPS-loss sentinel; the FC skips the
             # virtual GPS update and its receive timeout trips, while IMU
             # feeds stay live. (NaN would be folded away by -ffast-math.)
-            lon_pkt = 2.0 * HOME_LON - lon_true if self.gps_valid else 999.0
-            lat_pkt = 2.0 * HOME_LAT - lat_true if self.gps_valid else 999.0
+            lon_pkt = 2.0 * HOME_LON - lon_rep if self.gps_valid else 999.0
+            lat_pkt = 2.0 * HOME_LAT - lat_rep if self.gps_valid else 999.0
             pkt = struct.pack(
                 "<18d",
                 now - self.t0,
@@ -504,8 +538,8 @@ class FdmFeed(threading.Thread):
                 self.model.vel[0], self.model.vel[1], self.model.vel[2],         # ENU m/s
                 lon_pkt,                                                         # mirrored for the bridge
                 lat_pkt,
-                HOME_ALT_M + self.model.pos[2],
-                101325.0,
+                alt_rep,
+                101325.0 if self.gps_fix_valid else -1.0,   # negative: no-fix sentinel (sitl.c)
             )
             self.sock.sendto(pkt, ("127.0.0.1", FDM_PORT))
             time.sleep(0.02)

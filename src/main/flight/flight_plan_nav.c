@@ -162,6 +162,15 @@
 // the return anyway rather than hover forever.
 #define FP_RESCUE_HOVER_GATE_MPS   FP_PATTERN_START_SPEED_MPS
 #define FP_RESCUE_HOVER_TIMEOUT_US 15000000u
+// The rescue climb-hold rides with the aircraft while it still carries engage-time
+// speed (brake where it stops, never fly back to the engagement point) and for this
+// long after dispatch, so a position solution that is still recovering from an
+// outlier is not frozen into the hold point.
+#define FP_RESCUE_HOLD_SETTLE_US   1000000u
+// A resumed return regains the return altitude on the way home: this many metres
+// of climb per metre flown since the resume, so the rebuilt plan never parks on
+// the spot to climb straight back up.
+#define FP_RESCUE_RESUME_SLOPE     0.12f
 
 #if ENABLE_RESCUE_PLAN
 // Legacy PITCH_FORWARD gives up after 15 s of heading recovery
@@ -201,11 +210,19 @@ static struct {
     // flightPlanNavEngage() in place of the PG mission.
     waypoint_t staged[FP_INJECTED_PLAN_MAX];
     uint8_t stagedCount;
+    bool stagedResume;         // the staged plan carries on home (no leading hold)
+    float stagedZBiasM;        // altitude frame offset captured with the staged plan
+    float stagedReturnUpM;     // the staged plan's return altitude in the estimator's frame
+    float rescueReturnUpM;     // the active rescue plan's return altitude in the estimator's frame
     bool isRescuePlan;          // the active injected plan is a failsafe rescue
     bool rescueHeadingHold;     // pitch-forward heading recovery in progress
     timeUs_t rescueHeadingStartUs;
     bool rescueHoverPending;    // leading hold is braking to a hover before the return leg
     bool rescueDescentActive;   // altitude-only fallback descent (no executor)
+    bool rescueBrakeHold;       // leading waypoint is the climb-hold: it rides with the aircraft while it brakes
+    timeUs_t rescueHoldSettleUs;
+    bool rescueResume;          // active plan carries on home: altitude is regained along the way
+    float rescueResumeBaseU;    // ... ramping up from this estimator Up (m)
 #endif
 
     // HOLD pattern sub-target generation
@@ -320,6 +337,17 @@ static bool computeTargetEnuM(const waypoint_t *wp, vector3_t *out)
     // whichever source armed it first (baro or GPS). zBiasM is the frame
     // offset between the two, which aligns the target Up with the feedback Up.
     out->v[ENU_U] = (wp->altitude - origin.altCm) * 0.01f + fp.zBiasM;
+#if ENABLE_RESCUE_PLAN
+    // A rescue plan's return altitude is kept in the estimator's own frame (see
+    // buildRescuePlan), so it does not depend on the GPS origin. The origin is
+    // re-captured wherever the aircraft is whenever horizontal fusion restarts
+    // - which is exactly what a GPS outage followed by recovery does - and a
+    // plan staged just before that re-capture would otherwise have its whole
+    // altitude shifted by the height gained since arming.
+    if (fp.isRescuePlan) {
+        out->v[ENU_U] = fp.rescueReturnUpM;
+    }
+#endif
     return true;
 }
 
@@ -395,6 +423,24 @@ static bool dispatchWaypoint(void)
         targetEnuM.v[ENU_N] = est->position.v[ENU_N] * 0.01f;
     }
 
+#if ENABLE_RESCUE_PLAN
+    // The rescue climb-hold is "climb in place": where the estimator says the
+    // aircraft is, not where the single GPS sample in the plan put it. The
+    // hold keeps riding with the aircraft while it brakes (flightPlanNavUpdate).
+    const bool rescueBrakeHold = fp.isRescuePlan && fp.currentIndex == 0 && effective.type == WAYPOINT_TYPE_HOLD;
+    if (rescueBrakeHold) {
+        const positionEstimate3d_t *est = positionEstimatorGetEstimate();
+        targetEnuM.v[ENU_E] = est->position.v[ENU_E] * 0.01f;
+        targetEnuM.v[ENU_N] = est->position.v[ENU_N] * 0.01f;
+        fp.rescueHoldSettleUs = micros();
+    }
+    fp.rescueBrakeHold = rescueBrakeHold;
+    if (fp.isRescuePlan && fp.rescueResume && fp.currentIndex == 0) {
+        // The resumed leg regains the return altitude from here, along the way.
+        fp.rescueResumeBaseU = positionEstimatorGetEstimate()->position.v[ENU_U] * 0.01f;
+    }
+#endif
+
     const autopilotConfig_t *cfg = autopilotConfig();
     const bool isStationKeeping = (effective.type == WAYPOINT_TYPE_HOLD)
                                || (effective.type == WAYPOINT_TYPE_LAND)
@@ -459,8 +505,16 @@ static bool dispatchWaypoint(void)
         positionNavSetAccelLimits(0.0f, 0.0f);
         positionNavSetAltitudeArrivalRequired(false);
     } else {
+        // The climb-hold is reached only once the aircraft has slowed to the
+        // hover gate: with the target riding along, "within the hold radius"
+        // says nothing about having stopped.
+#if ENABLE_RESCUE_PLAN
+        const float completionSpeedMps = rescueBrakeHold ? FP_RESCUE_HOVER_GATE_MPS : FP_COMPLETION_ANY_MPS;
+#else
+        const float completionSpeedMps = FP_COMPLETION_ANY_MPS;
+#endif
         positionNavSetTargetEf(&targetEnuM, cruiseMps, arrivalRadiusM,
-                               FP_COMPLETION_ANY_MPS, true, onWaypointReached, NULL);
+                               completionSpeedMps, true, onWaypointReached, NULL);
         positionNavSetAccelLimits(0.0f, FP_APPROACH_DECEL_MPS2);
         // En-route waypoints advance on horizontal arrival; a vehicle that cannot
         // reach the commanded altitude must not orbit forever. HOLD, LAND and
@@ -835,10 +889,21 @@ static void updateLegCarrot(float dtS, timeUs_t currentTimeUs, const positionEst
         autopilotSetNavHeadingOverride(false, 0.0f);
     }
 
+    float carrotUpM = fp.legTargetEnuM.v[ENU_U];   // altitude tracks the waypoint, as the point path does
+#if ENABLE_RESCUE_PLAN
+    if (fp.rescueResume) {
+        // A resumed return does not climb the lost altitude back on the spot:
+        // the carrot's altitude rises from where the aircraft was when the
+        // plan resumed, at FP_RESCUE_RESUME_SLOPE per metre flown since, up
+        // to the waypoint's. Keyed on distance flown, not distance left: the
+        // target must never come back down as home draws nearer.
+        carrotUpM = fminf(carrotUpM, fp.rescueResumeBaseU + FP_RESCUE_RESUME_SLOPE * fmaxf(craftAlongM, 0.0f));
+    }
+#endif
     vector3_t carrot = {.v = {
         [ENU_E] = fp.legStartEnuM.x + legDir.x * fp.legProgressM,
         [ENU_N] = fp.legStartEnuM.y + legDir.y * fp.legProgressM,
-        [ENU_U] = fp.legTargetEnuM.v[ENU_U],   // altitude tracks the waypoint, as the point path does
+        [ENU_U] = carrotUpM,
     }};
     fp.carrotPrevEnuM.x = carrot.v[ENU_E];
     fp.carrotPrevEnuM.y = carrot.v[ENU_N];
@@ -980,78 +1045,117 @@ static void injectReturnHomePlan(timeUs_t currentTimeUs)
     }
 }
 
+// Estimator altitude frame versus the GPS MSL frame, from the current sample.
+static float captureZBiasM(void)
+{
+    gpsLocation_t origin;
+    if (positionEstimatorGetGpsOrigin(&origin)) {
+        return positionEstimatorGetAltitudeCm() * 0.01f - (gpsSol.llh.altCm - origin.altCm) * 0.01f;
+    }
+    return positionEstimatorGetAltitudeCm() * 0.01f;
+}
+
 #if ENABLE_RESCUE_PLAN
-// Failsafe rescue mission: [climb-in-place HOLD at the current position ->
-// FLYOVER home -> LAND home]. The leading HOLD gates on altitude arrival
-// (dispatchWaypoint sets altitudeArrivalRequired for HOLD), so the climb
-// completes before the return leg starts — legacy ATTAIN_ALT semantics.
-static uint8_t buildRescuePlan(waypoint_t out[FP_INJECTED_PLAN_MAX])
+// Failsafe rescue mission: [climb-in-place HOLD -> FLYOVER home -> LAND home].
+// The leading HOLD gates on altitude arrival (dispatchWaypoint sets
+// altitudeArrivalRequired for HOLD), so the climb completes before the return
+// leg starts — legacy ATTAIN_ALT semantics.
+//
+// The plan is built once, from the navigation data of that instant, and then
+// frozen for the whole return. Every value it takes has to survive being read
+// from a single sample of a receiver that has just been through a launch and a
+// fight: the return altitude is therefore specified in the estimator's own
+// frame (baro-referenced, smooth) rather than as a GPS MSL altitude, and the
+// leading hold targets the estimator's position rather than one GPS fix (see
+// dispatchWaypoint). A single outlier sample then has nothing to latch onto.
+//
+// `resume`: once the plan has already flown in this switch activation, a
+// rebuilt plan carries on home from where the aircraft is. Re-flying the
+// leading climb-hold after every dropout meant braking to a hover on the spot
+// and climbing the lost altitude straight back up at full throttle.
+static uint8_t buildRescuePlan(waypoint_t out[FP_INJECTED_PLAN_MAX], bool resume, float *returnUpM)
 {
     if (!STATE(GPS_FIX_HOME) || !STATE(GPS_FIX)) {
         return 0;
     }
 
-    const int32_t homeAltCm = GPS_home_llh.altCm;
-    const int32_t currentAltCm = gpsSol.llh.altCm;
-    const int32_t climbCm = (int32_t)gpsRescueConfig()->initialClimbM * 100;
-    const int32_t fixedCm = (int32_t)gpsRescueConfig()->returnAltitudeM * 100;
+    const float climbM = (float)gpsRescueConfig()->initialClimbM;
+    const float upNowM = positionEstimatorGetAltitudeCm() * 0.01f;   // estimator frame, zero at arming
 
-    int32_t returnAltCm;
+    float returnAltM;
     if (GPS_distanceToHome < gpsRescueConfig()->minStartDistM) {
         // Legacy close-range branch: modest headroom rather than a full climb
-        returnAltCm = MAX(homeAltCm + 750, currentAltCm + climbCm);
+        returnAltM = MAX(7.5f, upNowM + climbM);
     } else {
         switch (gpsRescueConfig()->altitudeMode) {
         case GPS_RESCUE_ALT_MODE_FIXED:
-            returnAltCm = homeAltCm + fixedCm;
+            returnAltM = (float)gpsRescueConfig()->returnAltitudeM;
             break;
         case GPS_RESCUE_ALT_MODE_CURRENT:
-            returnAltCm = currentAltCm + climbCm;
+            returnAltM = upNowM + climbM;
             break;
         case GPS_RESCUE_ALT_MODE_MAX:
         default:
-            // Legacy tracks max altitude relative to the arming point; home
-            // altitude anchors it back to the AMSL frame waypoints use.
-            returnAltCm = homeAltCm + (int32_t)gpsRescueGetMaxAltitudeCm() + climbCm;
+            // Legacy tracks max altitude relative to the arming point
+            returnAltM = gpsRescueGetMaxAltitudeCm() * 0.01f + climbM;
             break;
         }
     }
-    returnAltCm = MAX(returnAltCm, currentAltCm); // never command an en-route descent
+    returnAltM = MAX(returnAltM, upNowM); // never command an en-route descent
+    *returnUpM = returnAltM;
+
+    // Waypoint altitudes are MSL. Expressed as an offset from the current GPS
+    // altitude sample, so the plan reads sensibly wherever it is displayed;
+    // what is flown is returnUpM above, in the estimator's frame.
+    const int32_t returnAltCm = gpsSol.llh.altCm + (int32_t)lrintf((returnAltM - upNowM) * 100.0f);
 
     const uint16_t speedCmS = gpsRescueConfig()->groundSpeedCmS;
-    out[0] = (waypoint_t){
-        .latitude = gpsSol.llh.lat,
-        .longitude = gpsSol.llh.lon,
-        .altitude = returnAltCm,
-        .type = WAYPOINT_TYPE_HOLD,
-    };
-    out[1] = (waypoint_t){
+    uint8_t n = 0;
+    if (!resume) {
+        out[n++] = (waypoint_t){
+            .latitude = gpsSol.llh.lat,     // advisory: the climb-hold targets the estimator position
+            .longitude = gpsSol.llh.lon,
+            .altitude = returnAltCm,
+            .type = WAYPOINT_TYPE_HOLD,
+        };
+    }
+    out[n++] = (waypoint_t){
         .latitude = GPS_home_llh.lat,
         .longitude = GPS_home_llh.lon,
         .altitude = returnAltCm,
         .speed = speedCmS,
         .type = WAYPOINT_TYPE_FLYOVER,
     };
-    out[2] = (waypoint_t){
+    out[n++] = (waypoint_t){
         .latitude = GPS_home_llh.lat,
         .longitude = GPS_home_llh.lon,
         .altitude = returnAltCm,
         .speed = speedCmS,
         .type = WAYPOINT_TYPE_LAND,
     };
-    return 3;
+    return n;
 }
 
-bool flightPlanNavStageRescuePlan(void)
+static bool isLeadHoldWaypoint(const waypoint_t *wp)
+{
+    return wp != NULL && wp->type == WAYPOINT_TYPE_HOLD;
+}
+
+bool flightPlanNavStageRescuePlan(bool resume)
 {
     waypoint_t plan[FP_INJECTED_PLAN_MAX];
-    const uint8_t count = buildRescuePlan(plan);
+    float returnUpM = 0.0f;
+    const uint8_t count = buildRescuePlan(plan, resume, &returnUpM);
     if (count == 0) {
         return false;
     }
+    const float zBiasM = captureZBiasM();
 
     if (fp.active) {
         // Already flying (rx-loss during a mission): replace it immediately.
+        // The replacement is a complete plan: it brings its own altitude frame
+        // offset and starts its legs from the aircraft, not from the previous
+        // plan's last carrot.
         memcpy(fp.injected, plan, count * sizeof(plan[0]));
         fp.injectedCount = count;
         fp.currentIndex = 0;
@@ -1059,6 +1163,15 @@ bool flightPlanNavStageRescuePlan(void)
         fp.isRescuePlan = true;
         fp.rescueHeadingHold = false;
         fp.rescueHoverPending = false;
+        fp.rescueBrakeHold = isLeadHoldWaypoint(&plan[0]);
+        fp.rescueResume = resume && !fp.rescueBrakeHold;
+        fp.zBiasM = zBiasM;
+        fp.rescueReturnUpM = returnUpM;
+        fp.carrotPrevValid = false;
+        fp.carrotSpeedMps = 0.0f;
+        fp.measFiltValid = false;
+        fp.overspeedHold = false;
+        autopilotForceLevelPark(false);
         fp.stagedCount = 0;
         clearModifierState();
         dispatchWaypoint();
@@ -1067,6 +1180,9 @@ bool flightPlanNavStageRescuePlan(void)
 
     memcpy(fp.staged, plan, count * sizeof(plan[0]));
     fp.stagedCount = count;
+    fp.stagedResume = resume && !isLeadHoldWaypoint(&plan[0]);
+    fp.stagedZBiasM = zBiasM;
+    fp.stagedReturnUpM = returnUpM;
     return true;
 }
 
@@ -1274,10 +1390,15 @@ static void onWaypointReached(void *userData)
     }
 
 #if ENABLE_RESCUE_PLAN
+    // Both gates belong to the leading climb-hold only (a resumed plan starts
+    // on its return leg, with no hold to wait at).
+    const bool rescueLeadHold = fp.isRescuePlan && fp.currentIndex == 0 && activePlanCount() > 1
+                                && isLeadHoldWaypoint(wp);
+
     // Rescue climb complete but the IMU heading is untrusted: hold here and
     // pitch forward so GPS course-over-ground can teach the estimator its
     // heading before the return leg (legacy PITCH_FORWARD semantics).
-    if (fp.isRescuePlan && fp.currentIndex == 0 && activePlanCount() > 1 && !imuIsHeadingValid()) {
+    if (rescueLeadHold && !imuIsHeadingValid()) {
         fp.rescueHeadingHold = true;
         fp.rescueHeadingStartUs = micros();
         pitchForwardOverride(true);
@@ -1287,7 +1408,7 @@ static void onWaypointReached(void *userData)
     // Hover first, then return: the leading climb-hold must not hand the plan
     // to the return leg while the craft still carries engage-time speed. Enter
     // the holding state; the update loop releases it once the brake settles.
-    if (fp.isRescuePlan && fp.currentIndex == 0 && activePlanCount() > 1
+    if (rescueLeadHold
         && horizontalGroundSpeedMps(positionEstimatorGetEstimate()) >= FP_RESCUE_HOVER_GATE_MPS) {
         fp.rescueHoverPending = true;
         fp.holdStartUs = micros();
@@ -1356,10 +1477,18 @@ void flightPlanNavInit(void)
     fp.overspeedHold = false;
 #if ENABLE_RESCUE_PLAN
     fp.stagedCount = 0;
+    fp.stagedResume = false;
+    fp.stagedZBiasM = 0.0f;
+    fp.stagedReturnUpM = 0.0f;
+    fp.rescueReturnUpM = 0.0f;
     fp.isRescuePlan = false;
     fp.rescueHeadingHold = false;
     fp.rescueHoverPending = false;
     fp.rescueDescentActive = false;
+    fp.rescueBrakeHold = false;
+    fp.rescueHoldSettleUs = 0;
+    fp.rescueResume = false;
+    fp.rescueResumeBaseU = 0.0f;
 #endif
     clearModifierState();
 }
@@ -1392,12 +1521,7 @@ void flightPlanNavEngage(void)
     // minus GPS height above origin) is valid at any engagement altitude —
     // a failsafe rescue engages mid-flight, where the raw estimator reading
     // would shift the whole plan up by the current height.
-    gpsLocation_t origin;
-    if (positionEstimatorGetGpsOrigin(&origin)) {
-        fp.zBiasM = positionEstimatorGetAltitudeCm() * 0.01f - (gpsSol.llh.altCm - origin.altCm) * 0.01f;
-    } else {
-        fp.zBiasM = positionEstimatorGetAltitudeCm() * 0.01f;
-    }
+    fp.zBiasM = captureZBiasM();
 
     // HOLD waypoints keep the position target live for the hold duration; a
     // new target replaces the previous on advance anyway, so this module
@@ -1408,13 +1532,21 @@ void flightPlanNavEngage(void)
     fp.isRescuePlan = false;
     fp.rescueHeadingHold = false;
     fp.rescueHoverPending = false;
+    fp.rescueBrakeHold = false;
+    fp.rescueResume = false;
+    fp.rescueReturnUpM = 0.0f;
     if (fp.stagedCount > 0) {
         // A staged failsafe rescue plan replaces the PG mission entirely;
-        // rescue waypoint 0 is dispatched, never PG waypoint 0.
+        // rescue waypoint 0 is dispatched, never PG waypoint 0. It brings
+        // what it was built with: the altitude frame offset of its own
+        // sample, and whether it is a carry-on-home resume.
         memcpy(fp.injected, fp.staged, fp.stagedCount * sizeof(fp.injected[0]));
         fp.injectedCount = fp.stagedCount;
         fp.stagedCount = 0;
         fp.isRescuePlan = true;
+        fp.zBiasM = fp.stagedZBiasM;
+        fp.rescueReturnUpM = fp.stagedReturnUpM;
+        fp.rescueResume = fp.stagedResume;
         fp.active = true;
         dispatchWaypoint();
         return;
@@ -1458,6 +1590,9 @@ void flightPlanNavDisengage(void)
 #if ENABLE_RESCUE_PLAN
     fp.stagedCount = 0;
     fp.isRescuePlan = false;
+    fp.rescueBrakeHold = false;
+    fp.rescueResume = false;
+    fp.rescueReturnUpM = 0.0f;
     if (fp.rescueHeadingHold) {
         fp.rescueHeadingHold = false;
         pitchForwardOverride(false);
@@ -1483,6 +1618,9 @@ bool flightPlanNavInjectPlan(const waypoint_t *waypoints, uint8_t count)
     fp.overspeedHold = false;
 #if ENABLE_RESCUE_PLAN
     fp.isRescuePlan = false;
+    fp.rescueBrakeHold = false;
+    fp.rescueResume = false;
+    fp.rescueReturnUpM = 0.0f;
 #endif
     clearModifierState();
     // If dispatch fails (GPS origin lost) the state falls back to IDLE and
@@ -1549,6 +1687,27 @@ void flightPlanNavUpdate(timeUs_t currentTimeUs)
         updateLanding(currentTimeUs);
         return;
     }
+
+#if ENABLE_RESCUE_PLAN
+    if (fp.rescueBrakeHold && fp.state == FP_NAV_TARGETING && positionNavHasActiveTarget()) {
+        // Brake in place. Engaged at speed, the aircraft cannot stop on the
+        // engagement point: a hold frozen there turned every fast engagement
+        // into a long leg back the way it came. The hold rides with the
+        // aircraft until it has slowed to the hover gate, and for a short
+        // settle after dispatch so a position solution still recovering from an
+        // outlier is not frozen into the hold point.
+        const positionEstimate3d_t *est = positionEstimatorGetEstimate();
+        if (horizontalGroundSpeedMps(est) >= FP_RESCUE_HOVER_GATE_MPS
+            || cmpTimeUs(currentTimeUs, fp.rescueHoldSettleUs) < (timeDelta_t)FP_RESCUE_HOLD_SETTLE_US) {
+            const vector3_t here = {.v = {
+                [ENU_E] = est->position.v[ENU_E] * 0.01f,
+                [ENU_N] = est->position.v[ENU_N] * 0.01f,
+                [ENU_U] = fp.legTargetEnuM.v[ENU_U],
+            }};
+            positionNavMoveTargetEf(&here);
+        }
+    }
+#endif
 
     if (fp.state == FP_NAV_TARGETING || fp.state == FP_NAV_HOLDING) {
         if (!positionEstimatorIsValidXY()) {

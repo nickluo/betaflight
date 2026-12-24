@@ -122,6 +122,9 @@
 #include "telemetry/telemetry.h"
 #include "telemetry/custom_link.h"
 #include "flight/position_estimator.h"
+#if defined(USE_GPS_RESCUE) && ENABLE_RESCUE_PLAN
+#include "flight/rescue_switch.h"
+#endif
 
 #include "core.h"
 
@@ -881,7 +884,11 @@ bool processRx(timeUs_t currentTimeUs)
     // the whole mission, so neither throttleActive nor the air mode activation latch can ever raise, and
     // without this the I term would be reset on every PID loop - the aircraft would fly on P(+D) alone and
     // hold whatever steady-state rate error the motor trim and the loading demand, instead of trimming it out.
-    if (ARMING_FLAG(ARMED) && (isAirmodeActive || throttleActive || launchControlActive || hostControl || isFixedWing())) {
+    // The autopilot flying the throttle counts the same way: the pilot's stick stays at
+    // minimum for a whole return, and with the air mode feature off that zeroed the rate-loop
+    // I-term every PID loop of it - the aircraft came home on P and D alone.
+    const bool autopilotThrottle = FLIGHT_MODE(AUTOPILOT_MODE) || flightPlanNavIsRescueDescentActive();
+    if (ARMING_FLAG(ARMED) && (isAirmodeActive || throttleActive || launchControlActive || hostControl || autopilotThrottle || isFixedWing())) {
         pidSetItermReset(false);
         pidStabilisationState(PID_STABILISATION_ON);
     } else {
@@ -983,6 +990,14 @@ bool processRx(timeUs_t currentTimeUs)
     return true;
 }
 
+#if defined(USE_GPS_RESCUE) && ENABLE_RESCUE_PLAN
+static bool stageRescuePlan(bool resume, void *ctx)
+{
+    UNUSED(ctx);
+    return flightPlanNavStageRescuePlan(resume);
+}
+#endif
+
 void processRxModes(timeUs_t currentTimeUs)
 {
     static bool armedBeeperOn = false;
@@ -1052,8 +1067,20 @@ void processRxModes(timeUs_t currentTimeUs)
 
     updateActivatedModes();
 
+#if defined(USE_CUSTOM_LINK) || (defined(USE_GPS_RESCUE) && ENABLE_RESCUE_PLAN)
+    // One-key-return switch as the rest of this function sees it: active, and for
+    // RESCUE_SWITCH_HOLD_MS after it drops. One corrupted RC frame, or a dial resting on a
+    // range boundary, must neither drop a plan that is halfway home nor - through the host
+    // authority check below - hand the aircraft to the companion.
+    bool rescueSwitchActive = IS_RC_MODE_ACTIVE(BOXGPSRESCUE);
+#if defined(USE_GPS_RESCUE) && ENABLE_RESCUE_PLAN
+    static rescueSwitchState_t rescueSwitch;
+    rescueSwitchActive = rescueSwitchDebounce(&rescueSwitch, IS_RC_MODE_ACTIVE(BOXGPSRESCUE), millis());
+#endif
+#endif
+
 #ifdef USE_CUSTOM_LINK
-    customLinkUpdateRcModes(rxAreFlightChannelsValid());
+    customLinkUpdateRcModes(rxAreFlightChannelsValid(), rescueSwitchActive);
 #endif
 
 #ifdef USE_DSHOT
@@ -1071,7 +1098,7 @@ void processRxModes(timeUs_t currentTimeUs)
     const bool offboardHasPriority = ARMING_FLAG(ARMED)
         && customLinkIsModeRequested() && customLinkIsControlFresh()
         && !failsafeIsActive()
-        && !IS_RC_MODE_ACTIVE(BOXGPSRESCUE) && !IS_RC_MODE_ACTIVE(BOXAUTOPILOT)
+        && !rescueSwitchActive && !IS_RC_MODE_ACTIVE(BOXAUTOPILOT)
         && !FLIGHT_MODE(GPS_RESCUE_MODE | AUTOPILOT_MODE)
         && !flightPlanNavIsRescueDescentActive();
     // Release host PID/throttle authority before activating the pilot's modes.
@@ -1137,101 +1164,32 @@ void processRxModes(timeUs_t currentTimeUs)
     // switch is only pilot intent while channel data is real — otherwise hold
     // the current mode and let the policy decide at stage-2 entry.
     // A BOXGPSRESCUE switch flies the rescue as an autopilot mission: stage the
-    // rescue plan once on activation (it replaces any mission already flying),
-    // then request the autopilot to fly it. Only requests once the plan actually
+    // rescue plan on activation (it replaces any mission already flying), then
+    // request the autopilot to fly it. Only requests once the plan actually
     // stages (needs home + GPS fix), so a switch without a fix can't engage a
     // stale mission.
     // A held BOXGPSRESCUE switch that cannot stage a plan (no home/fix), or whose
     // plan aborts, degrades to an altitude-only descent rather than doing nothing
     // or hovering indefinitely - legacy emergency-descent parity. Failsafe owns
     // its own degrade path (failsafe.c), so this is switch-only.
+    // One-key-return logic proper (staging retries, descent latch, bounded restart,
+    // resume after a dropout): flight/rescue_switch.c.
     bool rescueSwitchRequest = false;
 #if defined(USE_GPS_RESCUE) && ENABLE_RESCUE_PLAN
+    // Staging, the fallback descent, the bounded restart and the resume-after-dropout
+    // live in flight/rescue_switch.c; this only feeds it and applies its outputs.
     bool rescueDescentRequest = false;
-    static bool rescueSwitchStaged = false;
-    static bool rescueSwitchDescending = false;
-    static bool rescueSwitchPrevActive = false;
-    static bool rescueSwitchFlewOnce = false;
-    static uint32_t rescueSwitchGapMs = 0;
-    static uint8_t rescueSwitchRestarts = 0;
-    static uint32_t rescueSwitchAbortMs = 0;
-    if (ARMING_FLAG(ARMED) && IS_RC_MODE_ACTIVE(BOXGPSRESCUE) && !failsafeIsActive()) {
-        if (!rescueSwitchStaged) {
-            rescueSwitchStaged = flightPlanNavStageRescuePlan();
-        }
-        // Latch the descent once the staged plan aborts, or on the falling
-        // edge of a plan that was flying: the fix-loss disengage path clears
-        // the executor without setting FP_NAV_ABORTED, and without this latch
-        // the held switch would neither re-stage (staged stays true) nor fall
-        // back to the descent - leaving the craft in bare ANGLE/rate at
-        // cruise speed. The edge (not a level test) keeps the staging ->
-        // engagement gap of the recovery re-stage from re-latching instantly.
-        // A staging failure (no fix) is not latched - if a fix returns,
-        // staging succeeds next cycle and the real plan flies. A plan that
-        // stays staged-but-not-engaged (e.g. the fix died inside the staging
-        // -> engagement gap) trips the 500 ms gap watchdog below.
-        const bool rescuePlanActive = flightPlanNavIsRescuePlanActive();
-        const bool rescuePlanLost = rescueSwitchPrevActive && !rescuePlanActive;
-        rescueSwitchPrevActive = rescuePlanActive;
-        if (rescuePlanActive) {
-            rescueSwitchFlewOnce = true;
-        }
-        if (rescueSwitchStaged && !rescuePlanActive && !STATE(GPS_FIX)) {
-            // Staged but the fix died before engagement could complete:
-            // invalidate the staging so the retry loop owns it - no fix means
-            // the descent request (!staged), a returning fix means a fresh
-            // stage and the real plan flies.
-            rescueSwitchStaged = false;
-            rescueSwitchGapMs = 0;
-        } else if (rescueSwitchStaged && rescueSwitchFlewOnce && !rescuePlanActive && !rescueSwitchDescending) {
-            // A plan that flew, then went quiet without aborting while the
-            // fix stayed healthy (e.g. the fix dropped and returned inside
-            // the recovery re-stage -> engagement gap): the 500 ms gap
-            // watchdog latches the descent rather than leave the craft in
-            // bare ANGLE at cruise speed. The first engagement is exempt -
-            // the OFFBOARD host-authority strip can legitimately hold it off
-            // for seconds, and the staging-failure branch already covers a
-            // dead fix there.
-            if (rescueSwitchGapMs == 0) {
-                rescueSwitchGapMs = millis();
-            } else if (millis() - rescueSwitchGapMs > 500) {
-                rescueSwitchDescending = true;
-                if (rescueSwitchAbortMs == 0) {
-                    rescueSwitchAbortMs = millis();
-                }
-            }
-        } else {
-            rescueSwitchGapMs = 0;
-        }
-        if (rescueSwitchStaged
-            && (flightPlanNavGetState() == FP_NAV_ABORTED || rescuePlanLost)) {
-            rescueSwitchDescending = true;
-            if (rescueSwitchAbortMs == 0) {
-                rescueSwitchAbortMs = millis();
-            }
-        }
-        // Bounded recovery: a transient abort (e.g. a heading glitch right
-        // after a violent engagement) must not strand an otherwise healthy
-        // craft in the altitude-only descent far from home. After a dwell,
-        // re-stage from the current position and re-fly while the navigation
-        // inputs are still healthy; capped so a genuinely bad engagement
-        // settles into the descent permanently.
-        if (rescueSwitchDescending
-            && rescueSwitchRestarts < 2
-            && rescueSwitchAbortMs != 0
-            && millis() - rescueSwitchAbortMs >= 1000
-            && STATE(GPS_FIX)
-            && positionEstimatorIsValidXY()) {
-            rescueSwitchRestarts++;
-            rescueSwitchStaged = false;
-            rescueSwitchDescending = false;
-            rescueSwitchAbortMs = 0;
-        }
-        if (rescueSwitchDescending || !rescueSwitchStaged) {
-            rescueDescentRequest = true;
-        } else {
-            rescueSwitchRequest = true;
-        }
+    if (ARMING_FLAG(ARMED) && rescueSwitchActive && !failsafeIsActive()) {
+        const rescueSwitchInput_t rescueInput = {
+            .planActive = flightPlanNavIsRescuePlanActive(),
+            .planAborted = flightPlanNavGetState() == FP_NAV_ABORTED,
+            .gpsFix = STATE(GPS_FIX),
+            .xyValid = positionEstimatorIsValidXY(),
+        };
+        const rescueSwitchOutput_t rescueOutput = rescueSwitchUpdate(
+            &rescueSwitch, &rescueInput, millis(), stageRescuePlan, NULL);
+        rescueSwitchRequest = rescueOutput.request;
+        rescueDescentRequest = rescueOutput.descent;
 #ifdef SIMULATOR_BUILD
         // [RTHDBG] rescue-switch state machine (SITL only), gated by SITL_RTH_TRACE=1
         {
@@ -1244,32 +1202,28 @@ void processRxModes(timeUs_t currentTimeUs)
             }
             const uint32_t nowMs = millis();
             if (dbgEnabled
-                && (lastStaged != rescueSwitchStaged || lastDescending != rescueSwitchDescending
-                    || lastActive != rescuePlanActive || lastRestarts != rescueSwitchRestarts
+                && (lastStaged != rescueSwitch.staged || lastDescending != rescueSwitch.descending
+                    || lastActive != rescueInput.planActive || lastRestarts != rescueSwitch.restarts
                     || nowMs - lastMs >= 1000)) {
-                lastStaged = rescueSwitchStaged; lastDescending = rescueSwitchDescending;
-                lastActive = rescuePlanActive; lastRestarts = rescueSwitchRestarts; lastMs = nowMs;
+                lastStaged = rescueSwitch.staged; lastDescending = rescueSwitch.descending;
+                lastActive = rescueInput.planActive; lastRestarts = rescueSwitch.restarts; lastMs = nowMs;
                 fprintf(stderr, "[RTHDBG] CORE ms=%u staged=%d descending=%d active=%d state=%d "
-                    "restarts=%u abortMs=%u gapMs=%u fix=%d home=%d xy=%d req=%d\n",
-                    nowMs, rescueSwitchStaged, rescueSwitchDescending, rescuePlanActive,
-                    flightPlanNavGetState(), rescueSwitchRestarts, rescueSwitchAbortMs,
-                    rescueSwitchGapMs, STATE(GPS_FIX), STATE(GPS_FIX_HOME),
-                    positionEstimatorIsValidXY(), rescueSwitchRequest);
+                    "restarts=%u abortMs=%u gapMs=%u fix=%d home=%d xy=%d req=%d raw=%d\n",
+                    nowMs, rescueSwitch.staged, rescueSwitch.descending, rescueInput.planActive,
+                    flightPlanNavGetState(), rescueSwitch.restarts, rescueSwitch.abortMs,
+                    rescueSwitch.gapMs, STATE(GPS_FIX), STATE(GPS_FIX_HOME),
+                    positionEstimatorIsValidXY(), rescueSwitchRequest, IS_RC_MODE_ACTIVE(BOXGPSRESCUE));
             }
         }
 #endif
     } else {
-        rescueSwitchStaged = false;
-        rescueSwitchDescending = false;
-        rescueSwitchPrevActive = false;
-        rescueSwitchFlewOnce = false;
-        rescueSwitchGapMs = 0;
-        rescueSwitchRestarts = 0;
-        rescueSwitchAbortMs = 0;
+        rescueSwitchReset(&rescueSwitch);
     }
     flightPlanNavRescueDescent(rescueDescentRequest, currentTimeUs);
 #endif
 
+    const bool rescuePlanCoasting = FLIGHT_MODE(AUTOPILOT_MODE)
+        && flightPlanNavIsRescuePlanActive() && positionEstimatorIsValidXY();
     bool autopilotRequested;
     if (failsafeIsActive()) {
         autopilotRequested = (failsafePhase() == FAILSAFE_AUTOPILOT);
@@ -1286,7 +1240,13 @@ void processRxModes(timeUs_t currentTimeUs)
         && !FLIGHT_MODE(GPS_RESCUE_MODE)
         && autopilotRequested
         && sensors(SENSOR_ACC)
-        && sensors(SENSOR_GPS) && STATE(GPS_FIX)
+        // A flying rescue plan keeps flying through a GPS blip on the position estimate,
+        // which coasts on the IMU for another 3 s: a single invalid navigation solution
+        // drops the fix flag, and a receiver going quiet for the link timeout drops it (and
+        // the sensor-present flag) through the GPS state machine - even when the receiver
+        // is already reporting again. Dropping the plan on either put the aircraft into the
+        // fallback descent, and the rebuilt plan then climbed everything back.
+        && ((sensors(SENSOR_GPS) && STATE(GPS_FIX)) || rescuePlanCoasting)
         // waypoints carry altitude; without altitude data the mission must not run
         && isAltitudeAvailable()
         && wasThrottleRaised()) {

@@ -50,7 +50,9 @@ bool customLinkIsControlFresh(void);
 bool customLinkHasControl(void);
 
 // Update source-aware mode authority after evaluating valid pilot channels.
-void customLinkUpdateRcModes(bool pilotModesValid);
+// rescueSwitchActive: the one-key-return switch as the rest of the firmware
+// sees it (debounced by the caller) - while it reads active, no host authority.
+void customLinkUpdateRcModes(bool pilotModesValid, bool rescueSwitchActive);
 bool customLinkIsModeRequested(void);
 
 // A fresh authorized arm request, or continuity of an already-armed pilot

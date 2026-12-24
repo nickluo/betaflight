@@ -95,12 +95,22 @@ bool flightPlanNavInjectPlan(const waypoint_t *waypoints, uint8_t count);
 bool flightPlanNavIsInjectedPlanActive(void);
 
 #if ENABLE_RESCUE_PLAN
-// Synthesise a failsafe rescue mission (climb-in-place, fly home, land) from
-// the current position and home, staged for the next flightPlanNavEngage() to
-// consume in place of the PG mission; injected immediately if the executor is
-// already active. Returns false when no home or fix exists to build a plan —
-// the failsafe caller then degrades to auto-landing.
-bool flightPlanNavStageRescuePlan(void);
+// Synthesise a failsafe rescue mission from the current position and home,
+// staged for the next flightPlanNavEngage() to consume in place of the PG
+// mission; injected immediately if the executor is already active. Returns
+// false when no home or fix exists to build a plan — the failsafe caller then
+// degrades to auto-landing.
+//
+// resume = false: [climb-in-place HOLD -> FLYOVER home -> LAND home]. The hold
+// brakes where the aircraft is (it rides along while the aircraft is fast) and
+// gates on reaching the return altitude. The return altitude is fixed in the
+// estimator's altitude frame, and the hold in its position frame, so a single
+// bad GPS sample at staging cannot deflect the plan.
+//
+// resume = true: for a plan that has already flown in this switch activation
+// and is being rebuilt after a dropout: [FLYOVER home -> LAND home], with the
+// return altitude regained along the way rather than by parking and climbing.
+bool flightPlanNavStageRescuePlan(bool resume);
 bool flightPlanNavIsRescuePlanActive(void);
 
 // Altitude-only emergency descent for a switch-invoked rescue that cannot stage
@@ -121,6 +131,7 @@ bool flightPlanNavIsRescueDescentActive(void);
 // alt-hold climbRate in force.
 float flightPlanNavGetRescueVerticalRateCmS(void);
 #else
+static inline bool flightPlanNavStageRescuePlan(bool resume) { (void)resume; return false; }
 static inline bool flightPlanNavIsRescuePlanActive(void) { return false; }
 static inline bool flightPlanNavIsRescueDescentActive(void) { return false; }
 static inline float flightPlanNavGetRescueVerticalRateCmS(void) { return 0.0f; }

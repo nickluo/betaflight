@@ -371,6 +371,15 @@ custom_link_unittest_DEFINES := \
 		USE_CUSTOM_LINK=
 
 
+rescue_switch_unittest_SRC := \
+		$(USER_DIR)/flight/rescue_switch.c
+
+rescue_switch_unittest_DEFINES := \
+		USE_GPS_RESCUE= \
+		ENABLE_FLIGHT_PLAN=1 \
+		ENABLE_RESCUE_PLAN=1
+
+
 rx_ibus_unittest_SRC := \
 		$(USER_DIR)/rx/ibus.c
 

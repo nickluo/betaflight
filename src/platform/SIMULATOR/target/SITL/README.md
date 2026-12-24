@@ -423,3 +423,36 @@ stderr snapshots (position-estimate validity and staleness, the GPS state
 machine and solution stamp, the env publish gate, and the rescue-switch state
 machine) — the diagnostic surface used to root-cause rescue degradations.
 Without either variable the build behaves exactly as before.
+
+### One-key return under faults (harness plant, no simulator)
+
+`src/test/sitl/sitl_rth_fault_test.py` flies the switch-invoked return on the
+harness plant with the radio link live, injects one event per scenario and
+records what the firmware does with it. It needs no simulator:
+
+    python3 src/test/sitl/sitl_rth_fault_test.py \
+        --binary obj/main/betaflight_SITL.elf --scenario all --expect fixed \
+        --workdir /tmp/rth_fault
+
+| scenario | event | what the return must do |
+| --- | --- | --- |
+| `fix_dip` | the receiver keeps reporting, its solution is invalid for 2 s | nothing: the plan rides through on the coasting estimate |
+| `fix_outage` | the receiver is silent for 5 s | the same: the fix is back before the estimate gives way |
+| `fix_outage_long` | the receiver is silent for 9 s | the plan is dropped and rebuilt; the rebuilt plan carries on home, regaining height along the way instead of parking and climbing |
+| `gps_outlier` | the position solution jumps 150 m east at the moment the dial is flipped | the plan is built from the estimator, so it is not deflected |
+| `rc_blip` | the radio link drops for 3 s (stage 2, failsafe procedure GPS-RESCUE) | the return in flight carries on under failsafe; it is not restarted on the spot |
+| `rth_dropout` | the RTH channel reads low for two frames while a BOXOFFBOARD switch is on and the companion streams full throttle | neither the plan nor the throttle changes hands |
+
+`--expect baseline` asserts the unwanted behaviour instead (the reproduction
+on a firmware without the fixes), `--expect none` only records. Each scenario
+writes `trajectory.csv`, `modes.csv` (active flight modes at 10 Hz) and, with
+`--debug-mode <name>`, `debug.csv` (the MSP debug array) into its directory
+under the workdir, plus `results.json` for the run.
+
+Two feed hooks carry the faults, both inert unless a scenario sets them.
+`FdmFeed.gps_offset_m` (east, north, up metres) offsets the reported solution.
+`FdmFeed.gps_fix_valid = False` sends the FDM packet with a negative pressure
+field, which `sitl.c` reads as "solution invalid": the feed stays live and the
+barometer is untouched, while the fix flag drops at the GPS task's next tick.
+That is a different failure from the out-of-range lat/lon sentinel, which
+models a receiver going silent.

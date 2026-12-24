@@ -102,9 +102,12 @@ void configureFailsafe(void)
 extern "C" {
     extern bool testSticksActive;
     extern bool testFlightPlanActive;
+    extern bool testFlightPlanIsRescue;
     extern flightPlanNavState_e testFlightPlanState;
     extern bool testStageRescuePlanResult;
     extern int testStageRescuePlanCalls;
+    extern bool testStageRescuePlanResume;
+    extern bool testRescueDescentActive;
 }
 
 class FlightFailsafeRescueTest : public ::testing::Test {
@@ -117,9 +120,12 @@ protected:
         flightModeFlags = 0;
         testSticksActive = false;
         testFlightPlanActive = false;
+        testFlightPlanIsRescue = false;
         testFlightPlanState = FP_NAV_IDLE;
         testStageRescuePlanResult = true;
         testStageRescuePlanCalls = 0;
+        testStageRescuePlanResume = false;
+        testRescueDescentActive = false;
         throttleStatus = THROTTLE_HIGH;
 
         failsafeInit();
@@ -138,9 +144,10 @@ protected:
         testFlightPlanActive = false;
     }
 
-    void startMission() {
+    void startMission(bool rescue = false) {
         ENABLE_FLIGHT_MODE(AUTOPILOT_MODE);
         testFlightPlanActive = true;
+        testFlightPlanIsRescue = rescue;
         testFlightPlanState = FP_NAV_TARGETING;
     }
 
@@ -240,6 +247,117 @@ TEST_F(FlightFailsafeRescueTest, MissionCompleteFallsBackToConfiguredProcedure)
     EXPECT_EQ(0, testStageRescuePlanCalls);
 }
 
+// A one-key return in flight when the radio drops: the plan is the pilot's own
+// request to come home, so it carries on under failsafe. It used to be rebuilt
+// on the spot - brake, climb the return altitude again - at every blip that
+// reached stage 2, and with the LAND rx-loss policy it was cut short into a
+// landing where it was.
+
+TEST_F(FlightFailsafeRescueTest, SwitchRescueInFlightCarriesOnUnderFailsafe)
+{
+    failsafeConfigMutable()->failsafe_procedure = FAILSAFE_PROCEDURE_GPS_RESCUE;
+    autopilotConfigMutable()->rxLossPolicy = AP_RX_LOSS_DISABLE;
+    startMission(true);
+
+    loseRxIntoStage2();
+
+    EXPECT_EQ(FAILSAFE_AUTOPILOT, failsafePhase());
+    EXPECT_TRUE(FLIGHT_MODE(FAILSAFE_MODE));
+    EXPECT_EQ(0, testStageRescuePlanCalls);
+    EXPECT_EQ(0, callCounts[COUNTER_MW_DISARM]);
+}
+
+TEST_F(FlightFailsafeRescueTest, SwitchRescueIsNotCutShortByRxLossLandPolicy)
+{
+    failsafeConfigMutable()->failsafe_procedure = FAILSAFE_PROCEDURE_GPS_RESCUE;
+    autopilotConfigMutable()->rxLossPolicy = AP_RX_LOSS_LAND;
+    startMission(true);
+
+    loseRxIntoStage2();
+
+    EXPECT_EQ(FAILSAFE_AUTOPILOT, failsafePhase());
+    EXPECT_EQ(0, testStageRescuePlanCalls);
+}
+
+TEST_F(FlightFailsafeRescueTest, WaypointMissionStillFollowsRxLossPolicy)
+{
+    // Without CONTINUE a waypoint mission gives way to the configured procedure
+    // at stage 2 (unchanged): here that procedure rebuilds it as a rescue.
+    failsafeConfigMutable()->failsafe_procedure = FAILSAFE_PROCEDURE_GPS_RESCUE;
+    autopilotConfigMutable()->rxLossPolicy = AP_RX_LOSS_DISABLE;
+    startMission(false);
+
+    loseRxIntoStage2();
+
+    EXPECT_EQ(FAILSAFE_AUTOPILOT, failsafePhase());
+    EXPECT_EQ(1, testStageRescuePlanCalls);
+    EXPECT_FALSE(testStageRescuePlanResume);
+}
+
+TEST_F(FlightFailsafeRescueTest, AbortedSwitchRescueIsReplacedByAFreshOne)
+{
+    failsafeConfigMutable()->failsafe_procedure = FAILSAFE_PROCEDURE_GPS_RESCUE;
+    autopilotConfigMutable()->rxLossPolicy = AP_RX_LOSS_DISABLE;
+    startMission(true);
+    testFlightPlanState = FP_NAV_ABORTED;
+
+    loseRxIntoStage2();
+
+    EXPECT_EQ(FAILSAFE_AUTOPILOT, failsafePhase());
+    EXPECT_EQ(1, testStageRescuePlanCalls);
+}
+
+// The throttle-low shortcut to "landed" exists for a pilot who idles the stick
+// on the ground. The stick also sits at minimum for a whole autopilot flight,
+// and there the shortcut disarmed a flying aircraft instead of flying the
+// configured landing.
+
+TEST_F(FlightFailsafeRescueTest, AutopilotThrottleIsNotPilotIdle)
+{
+    // A waypoint mission (not a return in flight, which carries on regardless):
+    // the configured procedure must run, here a controlled landing.
+    failsafeConfigMutable()->failsafe_procedure = FAILSAFE_PROCEDURE_AUTO_LANDING;
+    failsafeConfigMutable()->failsafe_throttle_low_delay = 10;
+    startMission(false);
+    throttleStatus = THROTTLE_LOW;
+    // longer than failsafe_throttle_low_delay since the stick was last high
+    sysTickUptime += 2000;
+
+    loseRxIntoStage2();
+
+    EXPECT_EQ(FAILSAFE_LANDING, failsafePhase());
+    EXPECT_EQ(0, callCounts[COUNTER_MW_DISARM]);
+}
+
+TEST_F(FlightFailsafeRescueTest, RescueFallbackDescentIsNotPilotIdle)
+{
+    failsafeConfigMutable()->failsafe_procedure = FAILSAFE_PROCEDURE_AUTO_LANDING;
+    throttleStatus = THROTTLE_LOW;
+    testRescueDescentActive = true;
+    sysTickUptime += 2000;
+
+    loseRxIntoStage2();
+
+    EXPECT_EQ(FAILSAFE_LANDING, failsafePhase());
+    EXPECT_EQ(0, callCounts[COUNTER_MW_DISARM]);
+}
+
+TEST_F(FlightFailsafeRescueTest, PilotIdleStickStillDisarmsOnLinkLoss)
+{
+    // The guard is about who owns the throttle: with the pilot's own stick low
+    // for longer than failsafe_throttle_low_delay the shortcut must still fire.
+    failsafeConfigMutable()->failsafe_procedure = FAILSAFE_PROCEDURE_AUTO_LANDING;
+    failsafeConfigMutable()->failsafe_throttle_low_delay = 10;
+    throttleStatus = THROTTLE_LOW;
+    sysTickUptime += 2000;
+
+    loseRxIntoStage2();
+
+    // straight to "landed" (disarmed), on into link monitoring in the same pass
+    EXPECT_EQ(FAILSAFE_RX_LOSS_MONITORING, failsafePhase());
+    EXPECT_EQ(1, callCounts[COUNTER_MW_DISARM]);
+}
+
 // STUBS
 
 extern "C" {
@@ -297,6 +415,7 @@ bool areSticksActive(uint8_t stickPercentLimit)
 }
 
 bool testFlightPlanActive = false;
+bool testFlightPlanIsRescue = false;
 flightPlanNavState_e testFlightPlanState = FP_NAV_IDLE;
 
 bool flightPlanNavIsActive(void)
@@ -304,17 +423,37 @@ bool flightPlanNavIsActive(void)
     return testFlightPlanActive;
 }
 
+bool flightPlanNavIsRescuePlanActive(void)
+{
+    return testFlightPlanActive && testFlightPlanIsRescue;
+}
+
 flightPlanNavState_e flightPlanNavGetState(void)
 {
     return testFlightPlanState;
 }
 
+bool testRescueDescentActive = false;
+
+bool flightPlanNavIsRescueDescentActive(void)
+{
+    return testRescueDescentActive;
+}
+
 bool testStageRescuePlanResult = true;
 int testStageRescuePlanCalls = 0;
+bool testStageRescuePlanResume = false;
 
-bool flightPlanNavStageRescuePlan(void)
+bool flightPlanNavStageRescuePlan(bool resume)
 {
     testStageRescuePlanCalls++;
+    testStageRescuePlanResume = resume;
+    if (testStageRescuePlanResult) {
+        // as the executor does: the staged plan is flying and targeting
+        testFlightPlanActive = true;
+        testFlightPlanIsRescue = true;
+        testFlightPlanState = FP_NAV_TARGETING;
+    }
     return testStageRescuePlanResult;
 }
 

@@ -158,6 +158,13 @@ SIM_AIM_DROP_M = 0.20
 # [LESO backend] Full-rate LESO diagnostics stream, read by the offline recorder
 # (drone_interceptor tools/airsim_diag/recorder.py). The vehicle's yaml does not publish it.
 SIM_LESO_DEBUG_TOPIC = "/fpv/leso/debug"
+# (m/s^2)/(m/s)^2: the simulator plant's aerodynamic drag along the craft's up axis, per unit mass.
+# The node's thrust command adds coeff x v_up x |v_up| (controller.axis_drag_coeff), so that the
+# acceleration its laws ask for is delivered up to the plant's full thrust. The plant's own value
+# (cosys-airsim MultiRotorPhysicsBody::createDragVertices: the body's 0.065 x 0.065 m top and
+# bottom faces plus four propeller "areas" pi x 0.1778^2, times the drag factor 1.3/4 / 2, times
+# the air density 1.225, on the 2.0 kg vehicle). The yaml's coefficient is the real machine's.
+SIM_AXIS_DRAG_COEFF = 0.0396
 # The node's image brake is the yaml's controller.visual_speed_slope, a camera- and target-
 # independent form (closing speed the cap allows per metre of range): the node turns it into a
 # per-pixel gain with the focal length and target width actually flown. The yaml's value is the
@@ -176,6 +183,7 @@ def apply_interceptor_profile(params, args, overrides=()):
         would take precedence over fov_deg, so they are dropped.
       - imu_bias: zeros (the simulator's IMU is bias-free; the yaml's is the vehicle's calibration).
       - controller.v_des: --guidance-speed.
+      - controller.axis_drag_coeff: the simulator plant's thrust-axis drag (SIM_AXIS_DRAG_COEFF).
       - estimation.w_guess / freeze_width (imm_ukf backend only): the simulator balloon's visual
         width (the yaml's is the real target's). The leso backend uses no width and keeps the yaml's.
       - leso backend (the yaml's guidance.backend): leso.aim_drop_m and the diagnostics topic.
@@ -204,6 +212,7 @@ def apply_interceptor_profile(params, args, overrides=()):
     if "camera.intrinsics" not in overrides:
         params.setdefault("camera", {}).pop("intrinsics", None)
     put("controller", "v_des", args.guidance_speed)
+    put("controller", "axis_drag_coeff", SIM_AXIS_DRAG_COEFF)
     # for the backend the node will run (the yaml's, unless --param changed it)
     leso_run = params.get("guidance", {}).get("backend") == "leso"
     if not leso_run:
@@ -2167,6 +2176,38 @@ class InterceptMission:
         j = int(np.argmin(d))
         return float(d[j]), float(t[k] + tt[j])
 
+    def target_contact(self, since):
+        """The simulator's collision records name the target and the interceptor against each other
+        since `since`. In the simulator's Burst contact mode the engine publishes the burst as
+        exactly this record (airsim_balloon_target.py, struck_on_record). It is reported with the
+        verdict, never the verdict: a pass is judged by its closest approach. False when no record
+        does or the simulator cannot be asked."""
+        try:
+            for vehicle, other in ((VEHICLE, TARGET), (TARGET, VEHICLE)):
+                collision = self.client.simGetCollisionInfo(vehicle_name=vehicle)
+                if collision.has_collided and collision.time_stamp > since and collision.object_name == other:
+                    return True
+        except Exception:  # noqa: BLE001 - an RPC failure here must not mask the sampled verdict
+            return False
+        return False
+
+    def pass_distance(self, min_distance, min_visual_distance):
+        """What to judge a pass by: (distance or None, "sampled" or "interpolated").
+
+        The rule stays the closest approach against HIT_DISTANCE; what changes is that the
+        interpolated closest approach (interp_cpa) can stand in for the sampled one. This loop
+        samples the range at about 15 Hz, 1.5-1.8 m of travel per sample at 25 m/s, so the samples
+        straddle the closest approach of a direct strike and read over the hit distance
+        ("missed pass ... from 1.02 m" on a pass that came within 0.26 m and burst the balloon,
+        2026-12-25). On the recorded passes the interpolation lies 0.05-0.3 m under a strike's
+        true minimum and within 0.04 m of a miss's, so it tells the two apart where the samples
+        do not; a contact record on its own does not (the distance threshold stands)."""
+        distance = min_visual_distance if min_visual_distance is not None else min_distance
+        interp = self.interp_cpa()[0]
+        if interp is not None and interp <= HIT_DISTANCE and (min_distance is None or interp < min_distance):
+            return interp, "interpolated"
+        return distance, "sampled"
+
     def run_intercept(self, abort=None, trigger_mission=True):
         """Fly one engagement; `abort` (interactive RTH dial) ends it early.
         trigger_mission=False supervises the pilot's existing RC MISSION."""
@@ -2376,23 +2417,29 @@ class InterceptMission:
             if result["took_off"] and distance > self.min_distance + 8.0:
                 # A kinetic pass ALWAYS reopens the range right after the closest approach
                 # (~12 m/s through-pass); judge the hit from the closest approach itself, not
-                # from the reopen event ordering.
-                hit_distance = (self.min_visual_distance if self.min_visual_distance is not None
-                                else self.min_distance)
-                result["closest_distance_m"] = self.min_distance
+                # from the reopen event ordering - sampled, or interpolated where the samples
+                # straddle it (pass_distance).
+                hit_distance, source = self.pass_distance(self.min_distance, self.min_visual_distance)
                 result["closest_visual_distance_m"] = self.min_visual_distance
+                result["closest_distance_interp_m"], result["closest_time_interp_s"] = self.interp_cpa()
                 result["duration_s"] = elapsed
                 if hit_distance is not None and hit_distance <= HIT_DISTANCE:
-                    log(f"INTERCEPT: closest approach {self.min_distance:.2f} m "
-                        f"(visual {fmt_or(self.min_visual_distance)} m, t+{elapsed:.1f}s)")
+                    # the simulator's own record of the strike, for the log only
+                    contact = ("; the simulator records contact with the target"
+                               if self.target_contact(launch_timestamp) else "")
+                    log(f"INTERCEPT: closest approach {hit_distance:.2f} m "
+                        f"({source}: sampled {self.min_distance:.2f} m, visual "
+                        f"{fmt_or(self.min_visual_distance)} m, t+{elapsed:.1f}s{contact})")
                     result["outcome"] = "hit"
+                    result["closest_distance_m"] = hit_distance
+                    result["hit_source"] = source
                     return result
                 log(f"missed pass: range reopened to {distance:.1f} m "
                     f"from {self.min_distance:.2f} m (visual "
                     f"{self.min_visual_distance if self.min_visual_distance is not None else float('nan'):.2f} m); "
                     f"ending engagement")
                 result["outcome"] = "opening_range"
-                result["closest_distance_interp_m"], result["closest_time_interp_s"] = self.interp_cpa()
+                result["closest_distance_m"] = self.min_distance
                 return result
             # Stagnation watchdog: no closing progress for 20 s while tracking is
             # up means the guidance is circling/blind — end it and go home.
@@ -2407,9 +2454,9 @@ class InterceptMission:
                         (self.min_distance is not None and mark_dist is not None
                          and mark_dist - self.min_distance >= 1.0):
                     progress_mark = (time.monotonic(), self.min_distance)
-            hit_distance = (self.min_visual_distance if self.min_visual_distance is not None
-                            else self.min_distance)
-            if hit_distance is not None and hit_distance <= HIT_DISTANCE:
+            hit_distance, source = self.pass_distance(self.min_distance, self.min_visual_distance)
+            in_range = hit_distance is not None and hit_distance <= HIT_DISTANCE
+            if in_range:
                 # keep sampling past the first inside sample so the interpolated closest
                 # approach is defined (the sampled value is the FIRST sample inside 1 m)
                 if len(self.gt_hist) >= 6:
@@ -2418,12 +2465,14 @@ class InterceptMission:
                         self.sample()
                         time.sleep(0.03)
                 result["closest_distance_interp_m"], result["closest_time_interp_s"] = self.interp_cpa()
-                log(f"INTERCEPT: closest approach {self.min_distance:.2f} m "
-                    f"(interpolated {fmt_or(result['closest_distance_interp_m'])} m, "
+                log(f"INTERCEPT: closest approach {hit_distance:.2f} m "
+                    f"({source}: sampled {self.min_distance:.2f} m, interpolated "
+                    f"{fmt_or(result['closest_distance_interp_m'])} m, "
                     f"visual {fmt_or(self.min_visual_distance)} m, t+{elapsed:.1f}s, "
                     f"height {height:.1f} m)")
                 result["outcome"] = "hit"
-                result["closest_distance_m"] = self.min_distance
+                result["closest_distance_m"] = hit_distance
+                result["hit_source"] = source
                 result["closest_visual_distance_m"] = self.min_visual_distance
                 result["duration_s"] = elapsed
                 return result

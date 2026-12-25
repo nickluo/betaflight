@@ -1088,6 +1088,8 @@ class InterceptMissionTest(unittest.TestCase):
             expected["imu_bias"] = [0.0, 0.0, 0.0]
             expected["camera"] = {"width_px": 1536, "height_px": 960, "fov_deg": 72.0}
             expected["controller"]["v_des"] = 8.0                 # --guidance-speed, however low
+            # the simulator plant's thrust-axis drag (the yaml's coefficient is the real machine's)
+            expected["controller"]["axis_drag_coeff"] = mission.SIM_AXIS_DRAG_COEFF
             self.assertEqual(expected["controller"]["v_pn_ref"], 12.0)
             # the leso backend uses no width: estimation.* stays the yaml's (2026-12-21)
             expected["leso"].update(debug_topic=mission.SIM_LESO_DEBUG_TOPIC, aim_drop_m=mission.SIM_AIM_DROP_M)
@@ -1098,10 +1100,11 @@ class InterceptMissionTest(unittest.TestCase):
         params = parameters()
         overrides = mission.apply_param_overrides(
             params, ["estimation.w_guess=1.0", "controller.v_des=33", "leso.aim_drop_m=0.05",
-                     "imu_bias=[0.1, 0, 0]", "camera.width_px=1280"])
+                     "imu_bias=[0.1, 0, 0]", "camera.width_px=1280", "controller.axis_drag_coeff=0.0"])
         mission.apply_interceptor_profile(params, SimpleNamespace(guidance_speed=20.0), overrides)
         self.assertEqual(params["estimation"]["w_guess"], 1.0)
         self.assertEqual(params["controller"]["v_des"], 33.0)
+        self.assertEqual(params["controller"]["axis_drag_coeff"], 0.0)   # e.g. a flight without the feed-forward
         self.assertEqual(params["leso"]["aim_drop_m"], 0.05)
         self.assertEqual(params["imu_bias"], [0.1, 0.0, 0.0])
         self.assertEqual((params["camera"]["width_px"], params["camera"]["height_px"]),
@@ -1170,6 +1173,19 @@ class InterceptMissionTest(unittest.TestCase):
             for name in ("climb_speed", "turn_cap_factor", "max_tilt", "terminal_floor",
                          "rate_control_attenuation", "target_width", "guidance_backend", "gimbal_mount"):
                 self.assertFalse(hasattr(args, name), name)
+
+    def test_simulator_thrust_axis_drag_is_the_plants(self):
+        """controller.axis_drag_coeff is the plant's own: the mission writes the simulator's on every
+        backend (the controller is shared), and its value is the simulator plant's drag along the up
+        axis recomputed from the plant's constants - so that a change of the plant (another
+        propeller, another drag factor) shows up here as well."""
+        body_faces, propellers, diameter, drag_factor, density, mass = 0.065 * 0.065, 4, 0.1778, 1.3 / 4, 1.225, 2.0
+        plants = (body_faces + propellers * math.pi * diameter ** 2) * drag_factor / 2 * density / mass
+        self.assertAlmostEqual(mission.SIM_AXIS_DRAG_COEFF, plants, delta=0.0006)
+        for backend in ("leso", "imm_ukf"):
+            params = {"guidance": {"backend": backend}, "controller": {"axis_drag_coeff": 0.0}}
+            mission.apply_interceptor_profile(params, SimpleNamespace(guidance_speed=20.0))
+            self.assertEqual(params["controller"]["axis_drag_coeff"], mission.SIM_AXIS_DRAG_COEFF, backend)
 
     def test_leso_settings_are_the_yamls(self):
         """The leso.* tuning is config/relative_imm_ukf_params.yaml's (user decision 2026-12-14;
@@ -2111,6 +2127,68 @@ class InterceptMissionTest(unittest.TestCase):
             has_collided=True, time_stamp=2, object_name=mission.TARGET)
         self.assertEqual(test.run_intercept()["outcome"], "lost")
         self.assertFalse(test.hard_collision)
+
+    def prepare_pass(self, offset_x, ys, contact=False):
+        """A supervised pass along y at a fixed x offset from a target at the origin: one scripted
+        sample per y, 60 ms apart (the real loop's period), each also entered in the ground-truth
+        history the interpolated closest approach is fitted to (interp_cpa)."""
+        test = self.prepare_intercept([])
+        test.client.simGetCollisionInfo.return_value = SimpleNamespace(
+            has_collided=contact, time_stamp=2, object_name=mission.TARGET)
+        # 10 m up: the loop counts a pass only once the craft has taken off (height over 2 m)
+        samples = [{"pos": (offset_x, y, -10), "vel": (0, 25, 0), "distance": math.hypot(offset_x, y),
+                    "target_pos": (0, 0, -10)} for y in ys]
+        test.gt_hist = []
+
+        def sample():
+            # the hit path keeps sampling for 0.35 s past the verdict (time.sleep is patched):
+            # beyond the script the craft flies on, away from the target
+            k = min(len(test.gt_hist), len(samples) - 1)
+            y = ys[k] + 1.5 * max(0, len(test.gt_hist) - len(samples) + 1)
+            state = {"pos": (offset_x, y, -10), "rpy": (0, 0, 0), "modes": [0],
+                     "vel": (0, 25, 0), "target_pos": (0, 0, -10),
+                     "distance": math.hypot(offset_x, y)}
+            test.gt_hist.append([0.06 * len(test.gt_hist), state["pos"], state["target_pos"]])
+            test.last_sample = state
+            test.min_distance = min(test.min_distance or math.inf, state["distance"])
+            return state
+
+        test.sample = sample
+        return test
+
+    @patch.object(mission.time, "sleep")
+    def test_a_strike_the_samples_straddle_is_judged_by_the_interpolated_closest_approach(self, _sleep):
+        """2026-12-25: at 25 m/s the 15 Hz loop read 1.02 m either side of a pass that came within
+        0.26 m and burst the balloon, and printed "missed pass". The interpolated closest approach
+        (interp_cpa) is fitted to the same samples and is under the hit distance: a hit, with that
+        distance reported, the first loop tick that has the six samples the fit needs."""
+        # x offset 0.9 m: the samples nearest the closest approach read 1.62 m either side of it
+        test = self.prepare_pass(0.9, (-9.0, -6.0, -3.0, -1.35, 1.35, 3.0, 12.6), contact=True)
+        buffer = io.StringIO()
+        with contextlib.redirect_stdout(buffer):
+            result = test.run_intercept()
+        self.assertEqual((result["outcome"], result["hit_source"]), ("hit", "interpolated"))
+        self.assertAlmostEqual(result["closest_distance_m"], 0.9, delta=0.05)
+        # the verdict came on the reopen sample (the hit path then samples on for a third of a second)
+        self.assertEqual(tuple(test.gt_hist[0][1]), (0.9, -9.0, -10))
+        self.assertLessEqual(7, len(test.gt_hist))
+        self.assertRegex(buffer.getvalue(), r"INTERCEPT: closest approach 0\.\d\d m \(interpolated: sampled 1\.62 m,")
+
+    @patch.object(mission.time, "sleep")
+    def test_a_near_miss_stays_a_miss_whatever_the_samples_or_the_contact_record_say(self, _sleep):
+        # 1.1 m wide of the target: the samples read 1.74 m, the fit 1.10 m - both over the distance
+        test = self.prepare_pass(1.1, (-9.0, -6.0, -3.0, -1.35, 1.35, 3.0, 12.6), contact=True)
+        result = test.run_intercept()
+        self.assertEqual(result["outcome"], "opening_range")
+        self.assertAlmostEqual(result["closest_distance_interp_m"], 1.1, delta=0.05)
+        self.assertEqual((result["closest_distance_m"], result.get("hit_source")),
+                         (math.hypot(1.1, 1.35), None))
+        # 0.5 m wide with a sample at the closest point: the samples themselves decide
+        # (six samples of history are what the fit needs; here the sampled minimum is already in)
+        test = self.prepare_pass(0.5, (-9.0, -6.0, -3.0, -1.35, 0.0, 1.35, 3.0, 12.6))
+        result = test.run_intercept()
+        self.assertEqual((result["outcome"], result["closest_distance_m"], result["hit_source"]),
+                         ("hit", 0.5, "sampled"))
 
     @patch.object(mission.time, "sleep")
     def test_range_reopening_ends_failed_pass_before_blind_turn(self, _sleep):

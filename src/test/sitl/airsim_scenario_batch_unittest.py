@@ -120,6 +120,17 @@ class ScenarioBatchTest(unittest.TestCase):
                 self.assertFalse(other.variants, key)
                 self.assertNotIn("--handheld-launcher", other.args, key)
 
+    def test_slow_target_scenarios_ask_for_thirty_meters_per_second(self):
+        """The acceptance and handheld geometries ask for 30 m/s of closing speed (until
+        2026-12-25: 20), the user's requirement being more than 20 m/s of horizontal speed at the
+        strike in every scenario."""
+        for key, scenario in batch.SCENARIOS.items():
+            argv = scenario.args
+            self.assertEqual(argv.count("--guidance-speed"), 1, key)
+            if key in ("acceptance", "handheld"):
+                self.assertEqual(argv[argv.index("--guidance-speed") + 1], "30.0", key)
+                self.assertGreaterEqual(float(argv[argv.index("--guidance-speed") + 1]), 30.0)
+
     def test_scenario_selection_rejects_unknown_names_and_keeps_order(self):
         self.assertEqual(batch.parse_scenarios("hover,fast,hover"), ["hover", "fast"])
         self.assertEqual(batch.parse_scenarios(""), list(batch.SCENARIOS))
@@ -447,6 +458,54 @@ class ScenarioBatchTest(unittest.TestCase):
         self.assertFalse(f["balloon_exited"] or f["physics_diverged"] or f["timed_out"])
         self.assertAlmostEqual(f["pass"]["miss_m"], 0.5, places=4)
         self.assertIsNone(batch.flight_problem(f))
+
+    def test_a_strike_the_mission_verdict_missed_is_counted_from_the_truth(self):
+        """At 25 m/s the mission loop (15 Hz) samples the range 1.5-1.8 m apart: it can read 1.02 m
+        either side of a pass that came within 0.3 m and burst the balloon, and prints "missed
+        pass" (2026-12-25). The truth's strike decides; the mission's verdict stays as the outcome."""
+        scenario = batch.SCENARIOS["acceptance"]
+        verdict = ("missed pass: range reopened to 9.1 m from 1.02 m (visual nan m); ending engagement")
+        # the truth of a strike: a free pass onto the target, then the strike response (as in
+        # test_strike_response_is_removed_from_the_pass)
+        rows = straight_pass(offset_y=0.4, below=0.5, target_speed=0.0)
+        cut = next(i for i, r in enumerate(rows) if r[1] >= -1.0)
+        struck_rows = [rows[i] for i in range(cut + 1)]
+        for k in range(1, 5):
+            struck_rows.append((struck_rows[-1][0] + 0.025, -1.0 + 0.25 * k, 0.4 - 0.1 * k, -50.0 - 0.125 * k,
+                                10.0, -4.0, -5.0, 0.0, 0.0, -50.5, 0.0, 0.0, 0.0))
+        tail = struck_rows[-1]
+        for k in range(1, 40):
+            struck_rows.append((tail[0] + 0.025 * k, *tail[1:4], 0.0, 0.0, 0.0, *tail[7:10], 0.0, 0.0, 0.0))
+        self.assertTrue(batch.pre_strike_pass(struck_rows, 99.0, 105.0)["strike"])
+        missed_pass = straight_pass(offset_y=1.5)          # a real miss: no contact, 1.5 m wide of it
+        self.assertFalse(batch.pre_strike_pass(missed_pass, 99.0, 105.0)["strike"])
+        with tempfile.TemporaryDirectory() as directory:
+            common = dict(outcome="opening_range", closest=1.02, console_outcome=verdict, events=((99.0, 0), (100.0, 1), (105.0, 0)))
+            struck = batch.analyze_flight(self.make_flight(
+                directory, "acceptance_r1", scenario, balloon="burst", samples=struck_rows, **common), scenario)
+            struck_no_burst_line = batch.analyze_flight(self.make_flight(
+                directory, "acceptance_r2", scenario, balloon="none", samples=struck_rows, **common), scenario)
+            real_miss = batch.analyze_flight(self.make_flight(
+                directory, "acceptance_r3", scenario, balloon="none", samples=missed_pass, **common), scenario)
+            burst_record_only = batch.analyze_flight(self.make_flight(
+                directory, "acceptance_r4", scenario, balloon="burst", samples=missed_pass, **common), scenario)
+            verdict_hit = batch.analyze_flight(self.make_flight(
+                directory, "acceptance_r5", scenario, samples=struck_rows, outcome="hit", closest=1.02,
+                balloon="none", events=((99.0, 0), (100.0, 1), (105.0, 0))), scenario)
+        self.assertTrue(struck["hit"])
+        self.assertEqual((struck["outcome"], struck["hit_evidence"]), ("opening_range", "truth closest approach"))
+        self.assertLess(struck["closest_m"], 0.2)          # the truth's closest approach replaces the sampled 1.02
+        self.assertEqual(batch.flight_label(struck), "命中(任务脚本记为脱靶(距离重新拉开))")
+        self.assertTrue(struck_no_burst_line["hit"])        # the truth alone is enough
+        self.assertEqual(struck_no_burst_line["hit_evidence"], "truth closest approach")
+        self.assertFalse(real_miss["hit"])                  # a real miss stays one
+        self.assertNotIn("hit_evidence", real_miss)
+        self.assertEqual((real_miss["closest_m"], batch.flight_label(real_miss)), (1.02, "脱靶(距离重新拉开)"))
+        self.assertTrue(burst_record_only["hit"])           # the engine's burst record alone is a strike
+        self.assertEqual(burst_record_only["hit_evidence"], "balloon burst")
+        self.assertEqual(verdict_hit["closest_m"], 1.02)   # a verdict the mission got right is not re-read
+        self.assertNotIn("hit_evidence", verdict_hit)
+        self.assertEqual(batch.flight_label(verdict_hit), "命中")
 
     def test_burst_note(self):
         """Contact mode "Burst" (2026-12-08): the balloon script reports the burst instead of a return to

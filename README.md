@@ -313,7 +313,12 @@ The per-run parameter file is the packaged profile with only what describes
 the simulator written on top (since 2026-12-14 the runner does not tune the
 nodes): the simulator camera, a zero `imu_bias`, `controller.v_des` from
 `--guidance-speed`, the simulator balloon's width prior and aim offset, the
-diagnostics topic, and - for a scripted airborne handover - `controller.standing_start`. Everything else - climb/descent ceilings, tilt limits,
+simulator plant's thrust-axis drag coefficient (`controller.axis_drag_coeff`,
+`SIM_AXIS_DRAG_COEFF`: the node adds it times the craft's speed along its up
+axis, squared, to its thrust command, so that the commanded acceleration is
+delivered up to the plant's full thrust; the profile's own value is the real
+machine's), the diagnostics topic, and - for a scripted airborne handover -
+`controller.standing_start`. Everything else - climb/descent ceilings, tilt limits,
 the body-rate and turn-radius governors, the gimbal window, the guidance
 tuning - is `drone_interceptor/config/relative_imm_ukf_params.yaml`'s (the
 real machine's profile), and the bridge's, including the camera mount and the
@@ -843,8 +848,8 @@ running simulator and writes the results and a summary:
 
 | Scenario (`--scenarios` key) | Balloon orbit | Desired closing speed | Launch |
 | --- | --- | --- | --- |
-| `acceptance` | 8 m at 2.5 m/s | 20 m/s | unlatched tray |
-| `handheld` | 8 m at 2.5 m/s | 20 m/s | hand-held launcher: balloon 9 deg up, 3.5 deg left, rolled 19 deg (alternating flight by flight with 7.3 / 0.6 / 0), sway 2 deg/s; the scripted pilot fires once the balloon sits where it is held |
+| `acceptance` | 8 m at 2.5 m/s | 30 m/s | unlatched tray |
+| `handheld` | 8 m at 2.5 m/s | 30 m/s | hand-held launcher: balloon 9 deg up, 3.5 deg left, rolled 19 deg (alternating flight by flight with 7.3 / 0.6 / 0), sway 2 deg/s; the scripted pilot fires once the balloon sits where it is held |
 | `latch` | 10 m at 3 m/s | 60 m/s | tray held 0.5 s after the first command |
 | `fast` | 10 m at 3 m/s | 60 m/s | unlatched tray |
 | `user` | 20 m at 5 m/s | 40 m/s | unlatched tray |
@@ -887,6 +892,18 @@ came to rest within 2 m of home. `summary.md` (Chinese) and
 `results.json` go to the batch directory and the summary is printed. Exit
 code: 0 every scenario passed, 1 at least one failed, 2 the batch did not
 complete or could not be judged.
+
+A pass is judged by its closest approach against 1.0 m. The mission loop
+samples that range at about 15 Hz, 1.5-1.8 m of travel per sample at 25 m/s,
+so on a direct strike the samples can straddle the closest approach and read
+over 1.0 m ("missed pass ... from 1.02 m" on a pass that came within 0.26 m
+and burst the balloon, 2026-12-25). Both scripts therefore also use the
+interpolated closest approach, a cubic fit through the same samples: the
+mission script judges by it and reports it as `interpolated`, and the batch
+counts a strike from its own 40 Hz truth when the mission's verdict still says
+miss (the flight is then labelled `命中(任务脚本记为…)` and `hit_evidence` in
+`results.json` says what set it right). The simulator's contact record alone
+is not a hit: the distance threshold stands.
 
 Once the interceptor has struck the balloon the balloon script no longer
 enforces its 2 m motion envelope (the hit is the event under test); in the

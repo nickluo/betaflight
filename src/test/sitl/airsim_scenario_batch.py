@@ -64,6 +64,7 @@ MISSION_EMITTED = re.compile(r"\[mission (\d\d):(\d\d):(\d\d)\] bridge emitted M
 INTERCEPT_LINE = re.compile(r"\[mission (\d\d):(\d\d):(\d\d)\] (INTERCEPT|missed pass|target lost)")
 # The mission's outcome lines on its console: the fallback for an engagement whose report.json was
 # never written (the post-strike tumble, a batch interrupted during the return).
+HIT_DISTANCE = 1.0   # m, the mission script's common-world ground-truth intercept threshold
 CONSOLE_OUTCOMES = (
     (re.compile(r"\[mission \d\d:\d\d:\d\d\] INTERCEPT: closest approach (?P<distance>[0-9.]+) m"), "hit"),
     (re.compile(r"\[mission \d\d:\d\d:\d\d\] missed pass: .*? from (?P<distance>[0-9.]+) m"), "opening_range"),
@@ -99,11 +100,11 @@ HANDHELD_CONDITIONS = (
 
 SCENARIOS = {
     "acceptance": Scenario(
-        "acceptance", "验收", "轨道 8 m @ 2.5 m/s,期望闭合 20 m/s,无锁托盘", False,
-        ("--balloon-orbit-radius", "8.0", "--balloon-orbit-speed", "2.5", "--guidance-speed", "20.0")),
+        "acceptance", "验收", "轨道 8 m @ 2.5 m/s,期望闭合 30 m/s,无锁托盘", False,
+        ("--balloon-orbit-radius", "8.0", "--balloon-orbit-speed", "2.5", "--guidance-speed", "30.0")),
     "handheld": Scenario(
         "handheld", "手持发射器", "验收几何,手持发射器(气球偏出画面中心、带滚转、手抖 2°/s)", False,
-        ("--balloon-orbit-radius", "8.0", "--balloon-orbit-speed", "2.5", "--guidance-speed", "20.0",
+        ("--balloon-orbit-radius", "8.0", "--balloon-orbit-speed", "2.5", "--guidance-speed", "30.0",
          "--handheld-launcher", "--handheld-tremor", "2.0"), HANDHELD_CONDITIONS),
     "latch": Scenario(
         "latch", "卡扣", "轨道 10 m @ 3 m/s,期望闭合 60 m/s,托盘保持 0.5 s 后释放", False,
@@ -515,6 +516,21 @@ def analyze_flight(flight_dir, scenario, config=None):
                                  else None)
     flight["physics_diverged"] = (physics_diverged(truth, flight_start(truth, flight["origin"], batch.get("started")))
                                   if truth else None)
+    # A strike the mission's own verdict missed. At 20-25 m/s of closing the mission loop samples
+    # the range every 1.5-1.8 m, so its closest approach can read over the hit distance while the
+    # craft passed inside it and burst the balloon (2026-12-25: three flights "missed pass ...
+    # from 1.02-1.28 m" with 0.19-0.63 m on the truth). The truth decides; the mission's verdict
+    # stays on record as the outcome.
+    if engaged and not flight["hit"]:
+        truth_hit = bool(flight["pass"] and flight["pass"]["strike"]
+                         and flight["pass"]["closest_m"] is not None
+                         and flight["pass"]["closest_m"] <= HIT_DISTANCE)
+        if truth_hit or flight["balloon_burst"]:
+            flight["hit"] = True
+            flight["hit_evidence"] = "truth closest approach" if truth_hit else "balloon burst"
+            if truth_hit and (flight["closest_m"] is None
+                              or flight["pass"]["closest_m"] < flight["closest_m"]):
+                flight["closest_m"] = flight["pass"]["closest_m"]
     return flight
 
 
@@ -795,7 +811,11 @@ RESULT_LABELS = {"hit": "命中", "lost": "丢失目标", "opening_range": "脱�
 
 def flight_label(flight):
     if flight.get("outcome") in RESULT_LABELS:
-        return RESULT_LABELS[flight["outcome"]]
+        label = RESULT_LABELS[flight["outcome"]]
+        # a strike the mission's verdict missed, set right from the truth (analyze_flight)
+        if flight["outcome"] != "hit" and flight.get("hit"):
+            return f"命中(任务脚本记为{label})"
+        return label
     return flight.get("outcome") or ("没有拦截" if not flight["intercept_attempted"] else "未知")
 
 

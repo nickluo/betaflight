@@ -161,9 +161,10 @@ SIM_LESO_DEBUG_TOPIC = "/fpv/leso/debug"
 # (m/s^2)/(m/s)^2: the simulator plant's aerodynamic drag along the craft's up axis, per unit mass.
 # The node's thrust command adds coeff x v_up x |v_up| (controller.axis_drag_coeff), so that the
 # acceleration its laws ask for is delivered up to the plant's full thrust. The plant's own value
-# (cosys-airsim MultiRotorPhysicsBody::createDragVertices: the body's 0.065 x 0.065 m top and
-# bottom faces plus four propeller "areas" pi x 0.1778^2, times the drag factor 1.3/4 / 2, times
-# the air density 1.225, on the 2.0 kg vehicle). The yaml's coefficient is the real machine's.
+# (cosys-airsim MultiRotorPhysicsBody::dragFactorUnit: the body's 0.065 x 0.065 m top and bottom
+# faces plus four rotor discs of pi x 0.1778^2 / 4 each, counted four times over by the simulator's
+# rotor drag factor, times the drag factor 1.3/4 / 2, times the air density 1.225, on the 2.0 kg
+# vehicle). The yaml's coefficient is the real machine's, from its geometry with the same model.
 SIM_AXIS_DRAG_COEFF = 0.0396
 # The node's image brake is the yaml's controller.visual_speed_slope, a camera- and target-
 # independent form (closing speed the cap allows per metre of range): the node turns it into a

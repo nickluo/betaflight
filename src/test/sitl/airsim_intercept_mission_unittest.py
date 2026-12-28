@@ -1179,8 +1179,10 @@ class InterceptMissionTest(unittest.TestCase):
         backend (the controller is shared), and its value is the simulator plant's drag along the up
         axis recomputed from the plant's constants - so that a change of the plant (another
         propeller, another drag factor) shows up here as well."""
-        body_faces, propellers, diameter, drag_factor, density, mass = 0.065 * 0.065, 4, 0.1778, 1.3 / 4, 1.225, 2.0
-        plants = (body_faces + propellers * math.pi * diameter ** 2) * drag_factor / 2 * density / mass
+        # MultiRotorPhysicsBody::dragFactorUnit: body top face + rotors x disc area (pi x d^2 / 4) x the
+        # simulator's rotor drag factor 4, times linear_drag_coefficient / 2, times the air density, per mass
+        body_faces, propellers, diameter, disc_drag_factor, drag_factor, density, mass = 0.065 * 0.065, 4, 0.1778, 4, 1.3 / 4, 1.225, 2.0
+        plants = (body_faces + propellers * disc_drag_factor * math.pi * (diameter / 2) ** 2) * drag_factor / 2 * density / mass
         self.assertAlmostEqual(mission.SIM_AXIS_DRAG_COEFF, plants, delta=0.0006)
         for backend in ("leso", "imm_ukf"):
             params = {"guidance": {"backend": backend}, "controller": {"axis_drag_coeff": 0.0}}

@@ -74,7 +74,10 @@ CONSOLE_OUTCOMES = (
 # launch package), never by searching argument text: a shell or an editor whose command line
 # merely mentions one of these names must not be touched.
 MISSION_SCRIPTS = ("airsim_intercept_mission.py", "airsim_balloon_target.py", "sitl_joystick.py")
-NODE_BINARIES = ("interceptor_node_relative_imm_ukf", "custom_link_bridge_node", "airsim_tracker_node")
+# interceptor_node_relative_imm_ukf was the interceptor's binary name until 2026-12-28: a stale one
+# of an earlier batch, or of a workspace not yet renamed, is still recognised by it.
+NODE_BINARIES = ("interceptor_node", "interceptor_node_relative_imm_ukf",
+                 "custom_link_bridge_node", "airsim_tracker_node")
 LAUNCH_PACKAGES = ("apm_bridge", "airsim_tracker", "drone_interceptor")
 SITL_BINARY = "betaflight_SITL.elf"
 BLOWUP_SPEED_M_S = 100.0               # the simulator's physics has diverged far beyond this

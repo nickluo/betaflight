@@ -453,7 +453,7 @@ class InterceptMissionTest(unittest.TestCase):
         process.log_path.exists.return_value = True
         process.log_path.read_text.return_value = "[ERROR] process has died: invalid parameter type"
         with self.assertRaisesRegex(RuntimeError, "ROS node died"):
-            process.wait_for_log("Relative IMM-UKF node ready", 5)
+            process.wait_for_log("Interceptor node ready", 5)
 
     def test_camera_view_guard_converts_enu_to_ned(self):
         # ENU heading 90 deg points north; pitch -30 deg points 30 deg up.
@@ -1002,29 +1002,28 @@ class InterceptMissionTest(unittest.TestCase):
 
     def test_airborne_handover_profile_declares_a_standing_start(self):
         """The hover handover is a standing start for the node (controller.standing_start): its
-        from-rest lateral laws without the boost. A launcher mission never declares it."""
-        def parameters(backend="leso"):
-            return {"controller": {"v_pn_ref": 12.0}, "guidance": {"backend": backend},
-                    "estimation": {}, "control": {}, "physics": {}}
+        from-rest lateral laws without the boost. A launcher mission never declares it, nor an
+        interactive session; a --param on the key is applied first and stays (the node has had the
+        one leso guidance backend since 2026-12-28: until then the declaration followed the
+        backend, and --param guidance.backend=imm_ukf switched it off)."""
+        def parameters():
+            return {"controller": {"v_pn_ref": 12.0}, "estimation": {}, "control": {}, "physics": {}}
         base = dict(guidance_speed=20.0)
         handed, launched = parameters(), parameters()
         mission.apply_interceptor_profile(handed, SimpleNamespace(**base))
         mission.apply_interceptor_profile(launched, SimpleNamespace(**base, launcher=True))
         self.assertIs(handed["controller"]["standing_start"], True)
         self.assertNotIn("standing_start", launched["controller"])
-        # the from-rest laws are the leso observer's: another backend does not declare it
-        other = parameters("imm_ukf")
-        mission.apply_interceptor_profile(other, SimpleNamespace(**base))
-        self.assertNotIn("standing_start", other["controller"])
         # ...nor a session in which the pilot may trigger at speed
         other = parameters()
         mission.apply_interceptor_profile(other, SimpleNamespace(**{**base, "interactive": True}))
         self.assertNotIn("standing_start", other["controller"])
-        # ...nor when --param moves the backend away from leso (the override is applied first)
+        # ...unless the user sets the key with --param: the override is applied first and the
+        # simulator's write skips it
         other = parameters()
-        overrides = mission.apply_param_overrides(other, ["guidance.backend=imm_ukf"])
+        overrides = mission.apply_param_overrides(other, ["controller.standing_start=false"])
         mission.apply_interceptor_profile(other, SimpleNamespace(**base), overrides)
-        self.assertNotIn("standing_start", other["controller"])
+        self.assertIs(other["controller"]["standing_start"], False)
 
     def test_simulator_profile_carries_the_simulators_sensors(self):
         """The yaml is the real machine's profile (2026-12-07): its accelerometer calibration and
@@ -1033,7 +1032,7 @@ class InterceptMissionTest(unittest.TestCase):
         def parameters():
             return {"camera": {"width_px": 1920, "height_px": 1200, "fov_deg": 71.51, "use_gimbal": True,
                                "intrinsics": [1333.0, 0.0, 960.0, 0.0, 1333.0, 600.0, 0.0, 0.0, 1.0]},
-                    "imu_bias": [0.0026, -0.0014, 0.0675], "guidance": {"backend": "leso"},
+                    "imu_bias": [0.0026, -0.0014, 0.0675],
                     "controller": {"v_pn_ref": 12.0}, "estimation": {}, "control": {}, "physics": {}}
         base = dict(guidance_speed=20.0)
         self.assertEqual(mission.SIM_IMAGE_PX, (1536, 960))
@@ -1059,22 +1058,20 @@ class InterceptMissionTest(unittest.TestCase):
 
     def test_mission_leaves_the_nodes_tuning_to_their_yaml(self):
         """User decision 2026-12-14: the mission script does not tune apm_bridge or
-        drone_interceptor. Besides the simulator's camera and IMU bias, v_des and the simulator's
-        target it writes nothing: the yaml's guidance, controller, estimation, control, physics
-        and leso values come out as they went in, launcher flight or handover, however low
-        --guidance-speed is. (Until that day the script wrote the leso.* block, the gimbal window,
-        the heading-rate limit, the speed caps and a v_pn_ref clamp from its own code.)"""
+        drone_interceptor. Besides the simulator's camera, IMU bias, v_des, thrust-axis drag, aim
+        offset and diagnostics topic (and the handover's standing start) it writes nothing: the
+        yaml's controller, estimation, control, physics and leso values come out as they went in,
+        launcher flight or handover, however low --guidance-speed is. (Until that day the script
+        wrote the leso.* block, the gimbal window, the heading-rate limit, the speed caps and a
+        v_pn_ref clamp from its own code.)"""
         def parameters():
-            return {"guidance": {"backend": "leso"},
-                    "leso": {"wo": 9.0, "aim_drop_m": 0.1, "N": 6.0},
+            return {"leso": {"wo": 9.0, "aim_drop_m": 0.1, "N": 6.0},
                     "controller": {"v_des": 40.0, "v_pn_ref": 12.0, "gimbal_window_min_deg": 15.0,
                                    "gimbal_window_keep_frac": 0.3, "max_yaw_rate": 0.1,
                                    "turn_radius_cap_factor": 0.9, "terminal_speed_floor": 9.0,
                                    "terminal_speed_los_rate_threshold": 0.4, "visual_speed_floor": 3.0,
-                                   "standing_start": False, "visual_speed_slope": 1.2,
-                                   "visual_speed_gain": 2520.0},
-                    "estimation": {"gyro_attitude_during_mission": False, "w_guess": 0.8,
-                                   "freeze_width": True},
+                                   "standing_start": False, "visual_speed_slope": 1.2},
+                    "estimation": {"gyro_attitude_during_mission": False},
                     "control": {"rate_control_attenuation": True},
                     "physics": {"v_climb": 17.0, "v_descent": 16.0, "max_tilt_deg": 70.0,
                                 "max_tilt_terminal_deg": 72.0},
@@ -1091,7 +1088,9 @@ class InterceptMissionTest(unittest.TestCase):
             # the simulator plant's thrust-axis drag (the yaml's coefficient is the real machine's)
             expected["controller"]["axis_drag_coeff"] = mission.SIM_AXIS_DRAG_COEFF
             self.assertEqual(expected["controller"]["v_pn_ref"], 12.0)
-            # the leso backend uses no width: estimation.* stays the yaml's (2026-12-21)
+            # the image brake (controller.visual_speed_slope) and estimation.* are the yaml's: the
+            # node estimates no target width (until 2026-12-28 an imm_ukf backend did, and the
+            # mission wrote that backend's width prior here)
             expected["leso"].update(debug_topic=mission.SIM_LESO_DEBUG_TOPIC, aim_drop_m=mission.SIM_AIM_DROP_M)
             if not extra.get("launcher", False) and not extra.get("interactive", False):
                 expected["controller"]["standing_start"] = True    # the scripted handover
@@ -1099,10 +1098,9 @@ class InterceptMissionTest(unittest.TestCase):
         # a --param the user set always wins over the simulator's values
         params = parameters()
         overrides = mission.apply_param_overrides(
-            params, ["estimation.w_guess=1.0", "controller.v_des=33", "leso.aim_drop_m=0.05",
+            params, ["controller.v_des=33", "leso.aim_drop_m=0.05",
                      "imu_bias=[0.1, 0, 0]", "camera.width_px=1280", "controller.axis_drag_coeff=0.0"])
         mission.apply_interceptor_profile(params, SimpleNamespace(guidance_speed=20.0), overrides)
-        self.assertEqual(params["estimation"]["w_guess"], 1.0)
         self.assertEqual(params["controller"]["v_des"], 33.0)
         self.assertEqual(params["controller"]["axis_drag_coeff"], 0.0)   # e.g. a flight without the feed-forward
         self.assertEqual(params["leso"]["aim_drop_m"], 0.05)
@@ -1176,99 +1174,75 @@ class InterceptMissionTest(unittest.TestCase):
 
     def test_simulator_thrust_axis_drag_is_the_plants(self):
         """controller.axis_drag_coeff is the plant's own: the mission writes the simulator's on every
-        backend (the controller is shared), and its value is the simulator plant's drag along the up
-        axis recomputed from the plant's constants - so that a change of the plant (another
-        propeller, another drag factor) shows up here as well."""
+        flight, and its value is the simulator plant's drag along the up axis recomputed from the
+        plant's constants - so that a change of the plant (another propeller, another drag factor)
+        shows up here as well."""
         # MultiRotorPhysicsBody::dragFactorUnit: body top face + rotors x disc area (pi x d^2 / 4) x the
         # simulator's rotor drag factor 4, times linear_drag_coefficient / 2, times the air density, per mass
         body_faces, propellers, diameter, disc_drag_factor, drag_factor, density, mass = 0.065 * 0.065, 4, 0.1778, 4, 1.3 / 4, 1.225, 2.0
         plants = (body_faces + propellers * disc_drag_factor * math.pi * (diameter / 2) ** 2) * drag_factor / 2 * density / mass
         self.assertAlmostEqual(mission.SIM_AXIS_DRAG_COEFF, plants, delta=0.0006)
-        for backend in ("leso", "imm_ukf"):
-            params = {"guidance": {"backend": backend}, "controller": {"axis_drag_coeff": 0.0}}
-            mission.apply_interceptor_profile(params, SimpleNamespace(guidance_speed=20.0))
-            self.assertEqual(params["controller"]["axis_drag_coeff"], mission.SIM_AXIS_DRAG_COEFF, backend)
+        params = {"controller": {"axis_drag_coeff": 0.028}}       # the yaml's: the real machine's
+        mission.apply_interceptor_profile(params, SimpleNamespace(guidance_speed=20.0))
+        self.assertEqual(params["controller"]["axis_drag_coeff"], mission.SIM_AXIS_DRAG_COEFF)
 
     def test_leso_settings_are_the_yamls(self):
-        """The leso.* tuning is config/relative_imm_ukf_params.yaml's (user decision 2026-12-14;
-        until then the mission rewrote the block from its own code). The mission adds only the
-        simulator's aim offset and the diagnostics topic, and only for the leso backend - the
-        yaml's guidance.backend, unless --param moves it."""
-        def parameters(backend):
-            return {"guidance": {"backend": backend}, "leso": {"wo": 9.0, "N": 6.0, "aim_drop_m": 0.1},
+        """The leso.* tuning is config/interceptor_params.yaml's (user decision 2026-12-14; until
+        then the mission rewrote the block from its own code). The mission adds only the
+        simulator's aim offset and the diagnostics topic - since 2026-12-28 on every flight: the
+        node's one guidance backend is the leso observer, and the mission no longer reads a
+        guidance.backend (until then an imm_ukf backend shared the node and took neither value)."""
+        def parameters():
+            return {"leso": {"wo": 9.0, "N": 6.0, "aim_drop_m": 0.1},
                     "controller": {"v_pn_ref": 12.0, "standing_start": False},
                     "estimation": {"gyro_attitude_during_mission": False}, "control": {}, "physics": {}}
-        leso = parameters("leso")
+        leso = parameters()
         mission.apply_interceptor_profile(leso, SimpleNamespace(guidance_speed=20.0))
-        self.assertEqual(leso["guidance"]["backend"], "leso")
         self.assertEqual(leso["leso"], {"wo": 9.0, "N": 6.0, "aim_drop_m": mission.SIM_AIM_DROP_M,
                                         "debug_topic": mission.SIM_LESO_DEBUG_TOPIC})
         self.assertIs(leso["estimation"]["gyro_attitude_during_mission"], False)   # the yaml's, not forced
-        baseline = parameters("imm_ukf")
-        mission.apply_interceptor_profile(baseline, SimpleNamespace(guidance_speed=20.0))
-        self.assertEqual(baseline["leso"], {"wo": 9.0, "N": 6.0, "aim_drop_m": 0.1})
-        # --param moves the backend before the simulator's leso values are written
-        other = parameters("leso")
-        overrides = mission.apply_param_overrides(other, ["guidance.backend=imm_ukf"])
-        mission.apply_interceptor_profile(other, SimpleNamespace(guidance_speed=20.0), overrides)
-        self.assertEqual(other["guidance"]["backend"], "imm_ukf")
-        self.assertEqual(other["leso"], {"wo": 9.0, "N": 6.0, "aim_drop_m": 0.1})
 
-    def test_simulator_target_width_reaches_the_imm_ukf_backend_alone(self):
-        """The simulator's target width is the imm_ukf backend's range scale, and the yaml carries
-        the real machine's (w_guess 0.8): an imm_ukf simulator flight runs on the simulator's own,
-        frozen there (2026-12-07 review: an imm_ukf run took the real target's width with the width
-        frozen, i.e. a range locked at 0.62 of the truth). The leso backend uses no width
-        (2026-12-21): the mission writes it none, and the yaml's estimation.* comes out as it went
-        in - a flight of that backend is the same whatever the width prior says. The image brake
-        is the yaml's controller.visual_speed_slope, untouched by the mission; for the imm_ukf
-        backend the node turns it into 2000 px*m/s on this camera for this balloon (slope x focal x
-        width)."""
-        def parameters(backend):
-            return {"guidance": {"backend": backend},
-                    "controller": {"visual_speed_slope": 1.5, "visual_speed_gain": 2520.0},
-                    "estimation": {"freeze_width": True, "w_guess": 0.8}, "leso": {}, "control": {},
-                    "physics": {}}
-        self.assertEqual(mission.SIM_TARGET_WIDTH_M, 1.3)
-        focal_sim = (mission.SIM_IMAGE_PX[0] / 2.0) / math.tan(math.radians(mission.SIM_HFOV_DEG) / 2.0)
-        profile = Path.home() / "workspace/fpv_ws/src/drone_interceptor/config/relative_imm_ukf_params.yaml"
-        if profile.exists():
-            yaml_params = yaml.safe_load(profile.read_text())[
-                "interceptor_node_relative_imm_ukf"]["ros__parameters"]
-            self.assertAlmostEqual(yaml_params["controller"]["visual_speed_slope"] * focal_sim
-                                   * mission.SIM_TARGET_WIDTH_M, 2000.0, places=6)
-            self.assertEqual(yaml_params["estimation"]["w_guess"], 0.8)        # the real target's
-        else:
+    def test_interceptor_profile_is_the_renamed_yaml_and_takes_only_the_simulators_values(self):
+        """The node's profile is config/interceptor_params.yaml under interceptor_node - the file
+        and the key start_ros reads (until 2026-12-28 the node was interceptor_node_relative_imm_ukf,
+        and an imm_ukf backend's width prior estimation.w_guess, written by the mission from
+        SIM_TARGET_WIDTH_M, lived in it; the node estimates no target width). On the real yaml the
+        mission's writes are exactly the simulator's keys and nothing else: the yaml's
+        leso.aim_drop_m is the real target's, not SIM_AIM_DROP_M, and its controller.visual_speed_slope
+        - the image brake the report records as visual_speed_slope_per_m - stays the yaml's."""
+        profile = Path.home() / "workspace/fpv_ws/src/drone_interceptor/config/interceptor_params.yaml"
+        if not profile.exists():
             self.skipTest(f"interceptor profile not on this machine: {profile}")
-        for backend in ("imm_ukf", "leso"):
-            params = parameters(backend)
-            mission.apply_interceptor_profile(params, SimpleNamespace(guidance_speed=20.0))
-            # the image brake, slope and per-pixel form, is the yaml's
-            self.assertEqual(params["controller"]["visual_speed_slope"], 1.5, backend)
-            self.assertEqual(params["controller"]["visual_speed_gain"], 2520.0, backend)
-            if backend == "imm_ukf":
-                self.assertIs(params["estimation"]["freeze_width"], True, backend)
-                self.assertEqual(params["estimation"]["w_guess"], mission.SIM_TARGET_WIDTH_M, backend)
-            else:
-                self.assertEqual(params["estimation"], {"freeze_width": True, "w_guess": 0.8}, backend)
-        # --param still has the last word on the width (both backends: given, it is left in place)
-        for backend in ("imm_ukf", "leso"):
-            params = parameters(backend)
-            overrides = mission.apply_param_overrides(params, ["estimation.w_guess=1.0"])
-            mission.apply_interceptor_profile(params, SimpleNamespace(guidance_speed=20.0), overrides)
-            self.assertEqual(params["estimation"]["w_guess"], 1.0, backend)
+        yaml_params = yaml.safe_load(profile.read_text())["interceptor_node"]["ros__parameters"]
+        self.assertNotEqual(yaml_params["leso"]["aim_drop_m"], mission.SIM_AIM_DROP_M)   # the real target's
+        slope = yaml_params["controller"].get("visual_speed_slope")     # the image brake, as the report records it
+        for extra in ({}, {"launcher": True}):
+            params = copy.deepcopy(yaml_params)
+            mission.apply_interceptor_profile(params, SimpleNamespace(**{"guidance_speed": 20.0, **extra}))
+            expected = copy.deepcopy(yaml_params)
+            expected["imu_bias"] = [0.0, 0.0, 0.0]
+            expected["camera"] = {**{key: value for key, value in yaml_params["camera"].items()
+                                     if key != "intrinsics"},
+                                  "width_px": 1536, "height_px": 960, "fov_deg": 72.0}
+            expected["controller"].update(v_des=20.0, axis_drag_coeff=mission.SIM_AXIS_DRAG_COEFF)
+            expected["leso"].update(debug_topic=mission.SIM_LESO_DEBUG_TOPIC, aim_drop_m=mission.SIM_AIM_DROP_M)
+            if not extra:
+                expected["controller"]["standing_start"] = True          # the scripted handover
+            self.assertEqual(params, expected, extra)
+            self.assertEqual(params["controller"].get("visual_speed_slope"), slope,
+                             "the image brake is the yaml's: the mission writes none of it")
 
     def test_start_ros_prepares_the_profiles_in_the_guarded_order(self):
         """What start_ros hands the two nodes (prepare_interceptor_profile / prepare_bridge_profile).
         The function-level tests hand-apply the order; a swap in start_ros would pass them all:
-        --param first, then the simulator's values, which follow the backend the node will run and
-        skip every key the user set. The bridge gets its yaml plus the camera, and --pitch-aim
-        only when given (user decision 2026-12-14: the mission does not tune the nodes)."""
+        --param first, then the simulator's values, which skip every key the user set. The bridge
+        gets its yaml plus the camera, and --pitch-aim only when given (user decision 2026-12-14:
+        the mission does not tune the nodes)."""
         def interceptor_yaml():
-            return {"interceptor_node_relative_imm_ukf": {"ros__parameters": {
-                "guidance": {"backend": "leso"}, "leso": {"wo": 8.0, "aim_drop_m": 0.1},
+            return {"interceptor_node": {"ros__parameters": {
+                "leso": {"wo": 8.0, "aim_drop_m": 0.1},
                 "controller": {"v_des": 40.0, "v_pn_ref": 12.0, "standing_start": False},
-                "estimation": {"gyro_attitude_during_mission": True, "w_guess": 0.8},
+                "estimation": {"gyro_attitude_during_mission": True},
                 "physics": {"max_tilt_deg": 65.0, "v_climb": 20.0}, "control": {}, "camera": {}}}}
         def bridge_yaml():
             return {"custom_link_bridge": {"ros__parameters": {
@@ -1278,44 +1252,51 @@ class InterceptMissionTest(unittest.TestCase):
         camera_args = dict(img_w=1536, img_h=960, hfov=72.0)
         with tempfile.TemporaryDirectory() as directory:
             out = Path(directory)
-            # a handover whose --param moves the backend and the width: no leso values, the user's width
+            # a handover whose --param overrides a simulator key and a tuning key: the user's
+            # values stay, the simulator's go everywhere else
             profile = interceptor_yaml()
             overrides = mission.prepare_interceptor_profile(
                 profile, out / "i1.yaml", SimpleNamespace(guidance_speed=8.0, launcher=False, **camera_args),
-                ["guidance.backend=imm_ukf", "estimation.w_guess=1.0", "physics.max_tilt_deg=95"])
-            written = yaml.safe_load((out / "i1.yaml").read_text())[
-                "interceptor_node_relative_imm_ukf"]["ros__parameters"]
-            self.assertEqual(overrides, {"guidance.backend": "imm_ukf", "estimation.w_guess": 1.0,
-                                        "physics.max_tilt_deg": 95.0})
-            self.assertEqual(written["guidance"]["backend"], "imm_ukf")
-            self.assertNotIn("debug_topic", written["leso"], "the backend moved: no leso values")
-            self.assertEqual(written["leso"]["aim_drop_m"], 0.1)
-            self.assertIs(written["controller"]["standing_start"], False,
-                         "not a leso handover any more: the yaml's value stays")
-            self.assertEqual(written["estimation"]["w_guess"], 1.0, "the user's, not the simulator's")
+                ["leso.aim_drop_m=0.05", "physics.max_tilt_deg=95"])
+            written = yaml.safe_load((out / "i1.yaml").read_text())["interceptor_node"]["ros__parameters"]
+            self.assertEqual(overrides, {"leso.aim_drop_m": 0.05, "physics.max_tilt_deg": 95.0})
+            self.assertEqual(written["leso"], {"wo": 8.0, "aim_drop_m": 0.05,
+                                             "debug_topic": mission.SIM_LESO_DEBUG_TOPIC},
+                             "the user's aim offset survives the simulator's write; the topic is still written")
+            self.assertIs(written["controller"]["standing_start"], True, "a scripted handover declares it")
             self.assertEqual(written["controller"]["v_des"], 8.0)
             self.assertEqual(written["controller"]["v_pn_ref"], 12.0, "untouched, however low v_des")
-            self.assertEqual(written["physics"]["max_tilt_deg"], 95.0)
+            self.assertEqual(written["physics"]["max_tilt_deg"], 95.0, "the user's, not the yaml's")
+            self.assertEqual(written["estimation"], {"gyro_attitude_during_mission": True},
+                             "the yaml's estimation as it went in")
             self.assertEqual(written["camera"], {"width_px": 1536, "height_px": 960, "fov_deg": 72.0})
-            # a launcher flight on the yaml's backend: the simulator's values
+            # the order itself: the overrides read the yaml's types, never the values the simulator
+            # writes (the node refuses a parameter of another type than the yaml declares) - so a
+            # --param on a key the simulator writes takes the yaml's float even when the simulator's
+            # value would be an int
+            profile = interceptor_yaml()
+            mission.prepare_interceptor_profile(
+                profile, out / "i4.yaml", SimpleNamespace(guidance_speed=8, launcher=True, **camera_args),
+                ["controller.v_des=33"])
+            written = yaml.safe_load((out / "i4.yaml").read_text())["interceptor_node"]["ros__parameters"]
+            self.assertEqual(written["controller"]["v_des"], 33.0)
+            self.assertIs(type(written["controller"]["v_des"]), float, "typed from the yaml, not from the simulator")
+            # a launcher flight: the simulator's values
             profile = interceptor_yaml()
             overrides = mission.prepare_interceptor_profile(
                 profile, out / "i2.yaml", SimpleNamespace(guidance_speed=20.0, launcher=True, **camera_args), [])
             self.assertEqual(overrides, {})
-            written = yaml.safe_load((out / "i2.yaml").read_text())[
-                "interceptor_node_relative_imm_ukf"]["ros__parameters"]
-            self.assertEqual(written["guidance"]["backend"], "leso")
+            written = yaml.safe_load((out / "i2.yaml").read_text())["interceptor_node"]["ros__parameters"]
             self.assertEqual(written["leso"], {"wo": 8.0, "aim_drop_m": mission.SIM_AIM_DROP_M,
                                              "debug_topic": mission.SIM_LESO_DEBUG_TOPIC})
             self.assertIs(written["controller"]["standing_start"], False, "a launcher mission never declares it")
-            self.assertEqual(written["estimation"], {"gyro_attitude_during_mission": True, "w_guess": 0.8},
-                             "the leso backend uses no width: the yaml's estimation as it went in")
-            # a scripted handover on the yaml's backend: the standing start is declared
+            self.assertEqual(written["estimation"], {"gyro_attitude_during_mission": True},
+                             "the yaml's estimation as it went in")
+            # a scripted handover: the standing start is declared
             profile = interceptor_yaml()
             mission.prepare_interceptor_profile(
                 profile, out / "i3.yaml", SimpleNamespace(guidance_speed=20.0, launcher=False, **camera_args), [])
-            written = yaml.safe_load((out / "i3.yaml").read_text())[
-                "interceptor_node_relative_imm_ukf"]["ros__parameters"]
+            written = yaml.safe_load((out / "i3.yaml").read_text())["interceptor_node"]["ros__parameters"]
             self.assertIs(written["controller"]["standing_start"], True)
             # the bridge: its yaml plus the camera; --pitch-aim only when given
             source = out / "sitl_parameters.yaml"
@@ -1330,6 +1311,97 @@ class InterceptMissionTest(unittest.TestCase):
             args = mission.prepare_bridge_profile(
                 source, out / "b2.yaml", SimpleNamespace(pitch_aim=55.0, img_w=1280, img_h=720, hfov=90.0))
             self.assertEqual(args, [f"parameters:={out / 'b2.yaml'}", "pitch_aim:=55.0"])
+
+    @patch.object(mission, "ManagedProcess")
+    @patch.object(mission, "log")
+    @patch.object(mission.time, "sleep")
+    @patch.object(mission.rclpy, "spin")
+    @patch.object(mission.rclpy, "init")
+    def test_start_ros_reads_the_renamed_profile_and_launches_the_renamed_node(self, _init, _spin, _sleep, _logged, process_class):
+        """start_ros reads install/.../drone_interceptor/config/interceptor_params.yaml under
+        interceptor_node, launches launch_interceptor.py with the profile it wrote and waits for the
+        node's ready line; report.json's configuration carries the yaml's controller.visual_speed_slope
+        (visual_speed_slope_per_m), the --param overrides and the values actually written. (Until
+        2026-12-28 the node was interceptor_node_relative_imm_ukf, launched by
+        launch_relative_imm_ukf.py from relative_imm_ukf_params.yaml, and the block carried its
+        imm_ukf backend's per-pixel figures.) Nothing is started: the processes are mocks."""
+        class Telemetry:
+            """RosInterface stand-in whose IMU counter grows by 100 per poll (the rate check reads it)."""
+            def __init__(self):
+                self.count = 0
+
+            @property
+            def imu_count(self):
+                self.count += 100
+                return self.count
+
+        interceptor_yaml = {"interceptor_node": {"ros__parameters": {
+            "leso": {"wo": 8.0, "aim_drop_m": 0.1},
+            "controller": {"v_des": 40.0, "v_pn_ref": 12.0, "standing_start": False,
+                           "visual_speed_slope": 1.25, "visual_speed_floor": 11.0,
+                           "terminal_speed_floor": 30.0, "terminal_speed_los_rate_threshold": 0.6,
+                           "vertical_brake_accel": 0.0, "turn_radius_cap_factor": 1.0},
+            "estimation": {"gyro_attitude_during_mission": True},
+            "control": {"rate_control_attenuation": False},
+            "physics": {"max_tilt_deg": 65.0, "v_climb": 20.0},
+            "camera": {"width_px": 1920, "height_px": 1200, "fov_deg": 71.51},
+            "imu_bias": [0.0026, -0.0014, 0.0675]}}}
+        bridge_yaml = {"custom_link_bridge": {"ros__parameters": {
+            "gimbal": {"pitch_aim": 10.0}, "camera": {"width_px": 640}}}}
+        with tempfile.TemporaryDirectory() as directory, patch.object(mission, "RosInterface", Telemetry):
+            ws = Path(directory)
+            share = ws / "install/drone_interceptor/share/drone_interceptor/config"
+            share.mkdir(parents=True)
+            (share / "interceptor_params.yaml").write_text(yaml.safe_dump(interceptor_yaml))
+            bridge_share = ws / "install/apm_bridge/share/apm_bridge/parameters"
+            bridge_share.mkdir(parents=True)
+            (bridge_share / "sitl_parameters.yaml").write_text(yaml.safe_dump(bridge_yaml))
+            test = self.make_mission()
+            test.workdir = ws / "mission"
+            test.workdir.mkdir()
+            test.args = SimpleNamespace(ros_ws=ws, guidance_speed=20.0, launcher=True, img_w=1536, img_h=960,
+                                        hfov=72.0, pitch_aim=None, param=["leso.aim_drop_m=0.05"],
+                                        balloon_motion="orbit", balloon_orbit_radius=20, balloon_orbit_speed=5)
+            test.msp_request = Mock(return_value=bytes([1, 12]))          # a GPS fix: 12 sats
+            test.start_tracker = Mock()
+            test.wait_for_ros_topic = Mock()
+            test.start_ros()
+            # the bridge: its yaml plus the camera; the interceptor: launch_interceptor.py with the
+            # profile start_ros wrote, then its ready line
+            started = process_class.call_args_list
+            self.assertEqual([c.args[0] for c in started], ["apm_bridge", "interceptor"])
+            self.assertIn("ros2 launch apm_bridge sitl.launch.py parameters:="
+                          f"{ws / 'mission/bridge_parameters.yaml'}", started[0].args[1][2])
+            self.assertIn("ros2 launch drone_interceptor launch_interceptor.py use_simulation:=False "
+                          f"use_radar:=False parameters:={ws / 'mission/interceptor_parameters.yaml'}",
+                          started[1].args[1][2])
+            self.assertEqual(started[1].kwargs["log_path"], ws / "mission/interceptor.log")
+            process_class.return_value.wait_for_log.assert_has_calls(
+                [call("Custom link up", mission.LINK_WAIT), call("Interceptor node ready", 30)])
+            test.wait_for_ros_topic.assert_called_once_with("/fpv/control_command", 30)
+            # the profile the node was launched with: the yaml's under the renamed key, --param first
+            document = yaml.safe_load((ws / "mission/interceptor_parameters.yaml").read_text())
+            self.assertEqual(list(document), ["interceptor_node"])
+            written = document["interceptor_node"]["ros__parameters"]
+            self.assertEqual(written["leso"], {"wo": 8.0, "aim_drop_m": 0.05,
+                                             "debug_topic": mission.SIM_LESO_DEBUG_TOPIC})
+            self.assertEqual(written["controller"]["v_des"], 20.0)
+            self.assertEqual(written["controller"]["visual_speed_slope"], 1.25)
+            self.assertIs(written["controller"]["standing_start"], False)      # a launcher flight
+            self.assertEqual(written["camera"], {"width_px": 1536, "height_px": 960, "fov_deg": 72.0})
+        # the report's configuration: the yaml's image brake, the overrides, what was written
+        configuration = test.report["configuration"]
+        self.assertEqual(configuration["visual_speed_slope_per_m"], 1.25)
+        self.assertEqual(configuration["param_overrides"], {"leso.aim_drop_m": 0.05})
+        self.assertEqual(configuration["guidance_speed_m_s"], 20.0)
+        self.assertEqual(configuration["climb_speed_limit_m_s"], 20.0)
+        self.assertEqual(configuration["turn_cap_factor"], 1.0)
+        self.assertIs(configuration["rate_control_attenuation"], False)
+        self.assertIs(configuration["gyro_attitude_during_mission"], True)
+        self.assertEqual(test.max_tilt_deg, 65.0)
+        # the per-pixel figures of the imm_ukf backend left the block with the backend (2026-12-28)
+        for gone in ("visual_speed_gain", "terminal_speed_bbox_threshold_px", "target_axial_feedforward_limit_m_s"):
+            self.assertNotIn(gone, configuration)
 
     def test_the_yaml_config_takes_no_return_as_a_boolean_only(self):
         # a store_true option in the YAML config: a bool, never the string "false" (which is true
@@ -1413,14 +1485,15 @@ class InterceptMissionTest(unittest.TestCase):
         """--param k=v (start_ros): the value takes the type the key already has in the profile -
         the node refuses a parameter of another type - and an array parameter takes a list of
         numbers, never a string (a string there kept the node from starting)."""
-        params = {"leso": {"wo": 8.0, "N": 5.0}, "camera": {"width_px": 1536, "fov_deg": 72.0},
-                  "leso.debug_topic_like": "x", "imu_bias": [0.0, 0.0, 0.0], "guidance": {"backend": "leso"}}
+        params = {"leso": {"wo": 8.0, "N": 5.0, "debug_topic": "/fpv/leso/debug"},
+                  "camera": {"width_px": 1536, "fov_deg": 72.0},
+                  "leso.debug_topic_like": "x", "imu_bias": [0.0, 0.0, 0.0]}
         out = mission.apply_param_overrides(params, ["leso.wo=10", "camera.width_px=1280",
-                                                     "camera.fov_deg=90", "guidance.backend=imm_ukf",
+                                                     "camera.fov_deg=90", "leso.debug_topic=/tmp/leso_debug",
                                                      "imu_bias=[0.1, 0, 0]", "leso.new_key=2.5",
                                                      "new.group.flag=true"])
         self.assertEqual(out, {"leso.wo": 10.0, "camera.width_px": 1280, "camera.fov_deg": 90.0,
-                               "guidance.backend": "imm_ukf", "imu_bias": [0.1, 0, 0],
+                               "leso.debug_topic": "/tmp/leso_debug", "imu_bias": [0.1, 0, 0],
                                "leso.new_key": 2.5, "new.group.flag": True})
         self.assertIs(type(params["leso"]["wo"]), float)
         self.assertIs(type(params["camera"]["width_px"]), int)

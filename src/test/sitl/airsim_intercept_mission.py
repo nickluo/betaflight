@@ -5,7 +5,7 @@ Orchestrates the full engagement against a running Cosys-AirSim environment:
 
   1. fresh SITL (provisioned: GPS virtual, aux table, GPS-Rescue RTH)
   2. apm_bridge custom_link relay (AirSim 5764 <-> bridge <-> SITL 5763)
-  3. airsim_tracker (YOLO+nanotrack) + drone_interceptor (relative IMM-UKF)
+  3. airsim_tracker (YOLO+nanotrack) + drone_interceptor (leso guidance)
   4. balloon flies to the standoff point (packaged profile: 80 m out, 50 m up; separate script)
   5. ground yaw alignment toward the balloon, ARM (props spin up; the bridge
      auto-publishes tracker_trigger ON on the arm edge)
@@ -141,21 +141,17 @@ SIM_IMAGE_PX = (1536, 960)
 SIM_HFOV_DEG = 72.0
 # What describes the SIMULATOR rather than the vehicle. apply_interceptor_profile writes it on top
 # of the yaml's tuning, and nothing else (user decision 2026-12-14: the mission script does not
-# tune the nodes - drone_interceptor's parameters come from config/relative_imm_ukf_params.yaml
+# tune the nodes - drone_interceptor's parameters come from config/interceptor_params.yaml
 # and apm_bridge's from parameters/sitl_parameters.yaml; a per-run change goes through --param).
-# The simulator balloon's effective visual width (m), the IMM-UKF's range scale (imm_ukf backend):
-# the yaml's w_guess is the real target's (0.8 m) and must not reach a simulator flight. The width
-# prior is FROZEN at it: the monocular w_est converged 0.56..0.81 run to run (3x r_est scale
-# error), which mistimed every range-keyed gate; 1.3 m = bbox width x range / focal measured on a
-# recording (1.26-1.48 m over 6-70 m). The leso backend uses no width (2026-12-21: its range is
-# the ownship closing speed over the box's optical expansion) and is not written one.
-SIM_TARGET_WIDTH_M = 1.3
-# [LESO backend] Aim this far BELOW the bbox centre (m): the detector locks the balloon's envelope,
+# (The node estimates no target width: its range is the ownship closing speed over the box's
+# optical expansion. Until 2026-12-28 an imm_ukf backend did, and the mission wrote that
+# backend's width prior, estimation.w_guess, into the profile.)
+# Aim this far BELOW the bbox centre (m): the detector locks the balloon's envelope,
 # whose centre sits above the pawn origin the mission scores. Measured mean vertical miss at the
 # closest approach: aim 0.675 -> 0.39 m low (v2), 0.27 -> 0.20 low (v3), 0.20 -> 0.14 low (A).
 # The yaml's 0.1 m is the real target's.
 SIM_AIM_DROP_M = 0.20
-# [LESO backend] Full-rate LESO diagnostics stream, read by the offline recorder
+# Full-rate interceptor diagnostics stream, read by the offline recorder
 # (drone_interceptor tools/airsim_diag/recorder.py). The vehicle's yaml does not publish it.
 SIM_LESO_DEBUG_TOPIC = "/fpv/leso/debug"
 # (m/s^2)/(m/s)^2: the simulator plant's aerodynamic drag along the craft's up axis, per unit mass.
@@ -164,18 +160,18 @@ SIM_LESO_DEBUG_TOPIC = "/fpv/leso/debug"
 # (cosys-airsim MultiRotorPhysicsBody::dragFactorUnit: the body's 0.065 x 0.065 m top and bottom
 # faces plus four rotor discs of pi x 0.1778^2 / 4 each, counted four times over by the simulator's
 # rotor drag factor, times the drag factor 1.3/4 / 2, times the air density 1.225, on the 2.0 kg
-# vehicle). The yaml's coefficient is the real machine's, from its geometry with the same model.
+# vehicle). The yaml's coefficient is the real machine's (an estimate; the same model with the bare
+# discs gives its lower bound).
 SIM_AXIS_DRAG_COEFF = 0.0396
 # The node's image brake is the yaml's controller.visual_speed_slope, a camera- and target-
-# independent form (closing speed the cap allows per metre of range): the node turns it into a
-# per-pixel gain with the focal length and target width actually flown. The yaml's value is the
-# simulator brake, 2000 px*m/s on this camera for this balloon; the unit test pins that relation.
+# independent form (closing speed the cap allows per metre of range), which the node applies to
+# its scale-free range; the mission writes none of it.
 
 
 def apply_interceptor_profile(params, args, overrides=()):
     """The simulator's sensors and environment on top of the yaml's tuning - nothing else.
 
-    drone_interceptor's parameters come from config/relative_imm_ukf_params.yaml (the vehicle's
+    drone_interceptor's parameters come from config/interceptor_params.yaml (the vehicle's
     profile). The mission does not tune the node (user decision 2026-12-14; until then it wrote
     the leso.* block, the gimbal window, the heading-rate limit, the speed caps and more from
     here, which is how the simulator came to fly a different gimbal loop from the vehicle). It
@@ -185,10 +181,11 @@ def apply_interceptor_profile(params, args, overrides=()):
       - imu_bias: zeros (the simulator's IMU is bias-free; the yaml's is the vehicle's calibration).
       - controller.v_des: --guidance-speed.
       - controller.axis_drag_coeff: the simulator plant's thrust-axis drag (SIM_AXIS_DRAG_COEFF).
-      - estimation.w_guess / freeze_width (imm_ukf backend only): the simulator balloon's visual
-        width (the yaml's is the real target's). The leso backend uses no width and keeps the yaml's.
-      - leso backend (the yaml's guidance.backend): leso.aim_drop_m and the diagnostics topic.
-      - the airborne handover's standing start (controller.standing_start), leso backend only.
+      - leso.aim_drop_m and the diagnostics topic (leso.debug_topic): the simulator balloon's hit
+        point below the box centre (the yaml's 0.1 m is the real target's), and the observer's
+        debug stream.
+      - the airborne handover's standing start (controller.standing_start) for a scripted hover
+        handover.
     `overrides` are the keys the user set with --param; those always win.
 
     云台俯仰参数域为相机相对机身的 ROS FLU 俯仰 (X 轴向 +Z 旋转为负, 向上 = -90°, 过天顶连续):
@@ -214,18 +211,8 @@ def apply_interceptor_profile(params, args, overrides=()):
         params.setdefault("camera", {}).pop("intrinsics", None)
     put("controller", "v_des", args.guidance_speed)
     put("controller", "axis_drag_coeff", SIM_AXIS_DRAG_COEFF)
-    # for the backend the node will run (the yaml's, unless --param changed it)
-    leso_run = params.get("guidance", {}).get("backend") == "leso"
-    if not leso_run:
-        # The IMM-UKF's monocular range scale is the simulator balloon's width. The leso backend
-        # uses no width: its range is the ownship closing speed over the box's optical expansion,
-        # so the width prior is left as the yaml's (unread by that backend).
-        put("estimation", "freeze_width", True)
-        put("estimation", "w_guess", SIM_TARGET_WIDTH_M)
-
-    if leso_run:
-        put("leso", "debug_topic", SIM_LESO_DEBUG_TOPIC)
-        put("leso", "aim_drop_m", SIM_AIM_DROP_M)
+    put("leso", "debug_topic", SIM_LESO_DEBUG_TOPIC)
+    put("leso", "aim_drop_m", SIM_AIM_DROP_M)
 
     # A hover handover (--no-launcher, scripted) is a standing start: the craft is at rest when
     # the mission triggers, as one on its launcher is. Not in an interactive session, where the
@@ -235,10 +222,7 @@ def apply_interceptor_profile(params, args, overrides=()):
     # speed is a ground launch's first seconds without its tray: with the airborne law a 5 m/s
     # orbit engaged at its far point was passed 0.8-0.9 m to the side, every time (2026-12-07,
     # interleaved: 3 of 3 on the standing-start law at 0.24 m or less to the side).
-    # ...with the leso backend only: the from-rest laws are the observer's, and without them the
-    # node would not call it a standing start.
-    if (not getattr(args, "launcher", False) and not getattr(args, "interactive", False)
-            and leso_run):
+    if (not getattr(args, "launcher", False) and not getattr(args, "interactive", False)):
         put("controller", "standing_start", True)
     return params
 
@@ -247,10 +231,9 @@ def prepare_interceptor_profile(profile, destination, args, param_items):
     """The interceptor node's profile for this flight, written to `destination`: its yaml's
     parameters with the explicit --param overrides first and the simulator's values on top
     (apply_interceptor_profile; they skip every key the user set). Returns the overrides.
-    The order matters: the node refuses a parameter of another type than the yaml declares (so
-    the overrides read the yaml's types), and the simulator's leso values must follow the backend
-    the node will run (the yaml's, unless --param moved it)."""
-    params = profile["interceptor_node_relative_imm_ukf"]["ros__parameters"]
+    The order matters: the node refuses a parameter of another type than the yaml declares, so
+    the overrides read the yaml's types."""
+    params = profile["interceptor_node"]["ros__parameters"]
     overrides = apply_param_overrides(params, param_items)
     apply_interceptor_profile(params, args, overrides)
     destination.write_text(yaml.safe_dump(profile))
@@ -1282,9 +1265,9 @@ class InterceptMission:
         self.start_tracker()
         log("tracker up (/fpv/target_bbox present)")
 
-        config_path = self.args.ros_ws / "install/drone_interceptor/share/drone_interceptor/config/relative_imm_ukf_params.yaml"
+        config_path = self.args.ros_ws / "install/drone_interceptor/share/drone_interceptor/config/interceptor_params.yaml"
         profile = yaml.safe_load(config_path.read_text())
-        params = profile["interceptor_node_relative_imm_ukf"]["ros__parameters"]
+        params = profile["interceptor_node"]["ros__parameters"]
         # --param overrides first, then the simulator's values (prepare_interceptor_profile)
         profile_path = self.workdir / "interceptor_parameters.yaml"
         overrides = prepare_interceptor_profile(profile, profile_path, self.args, self.args.param)
@@ -1306,26 +1289,24 @@ class InterceptMission:
             "balloon_motion": self.args.balloon_motion,
             "balloon_orbit_radius_m": self.args.balloon_orbit_radius,
             "balloon_orbit_speed_m_s": self.args.balloon_orbit_speed,
-            "visual_speed_gain": params["controller"]["visual_speed_gain"],
+            "visual_speed_slope_per_m": params["controller"].get("visual_speed_slope", 0.0),
             "visual_speed_floor_m_s": params["controller"]["visual_speed_floor"],
             "terminal_speed_floor_m_s": params["controller"]["terminal_speed_floor"],
-            "terminal_speed_bbox_threshold_px": params["controller"]["terminal_speed_bbox_threshold"],
             "terminal_speed_los_rate_threshold_rad_s": params["controller"]["terminal_speed_los_rate_threshold"],
             "vertical_brake_accel_m_s2": params["controller"]["vertical_brake_accel"],
             "gyro_attitude_during_mission": params["estimation"]["gyro_attitude_during_mission"],
-            "target_axial_feedforward_limit_m_s": params["controller"]["target_axial_feedforward_limit"],
             "ros_domain_id": ROS_DOMAIN,
             "hit_distance_m": HIT_DISTANCE,
             "param_overrides": self.report["configuration"].get("param_overrides", {})}
         interceptor = ManagedProcess(
             "interceptor", self.ros_launch_argv(
-                "drone_interceptor", "launch_relative_imm_ukf.py",
+                "drone_interceptor", "launch_interceptor.py",
                 ["use_simulation:=False", "use_radar:=False",
                  f"parameters:={profile_path}"]),
             log_path=self.workdir / "interceptor.log")
         interceptor.start()
         self.processes.append(interceptor)
-        interceptor.wait_for_log("Relative IMM-UKF node ready", 30)
+        interceptor.wait_for_log("Interceptor node ready", 30)
         self.wait_for_ros_topic("/fpv/control_command", 30)
         log("interceptor up (/fpv/control_command present)")
 
@@ -3430,7 +3411,7 @@ def parse_arguments(argv=None):
                         help="interceptor node parameter override on top of the yaml and the "
                              "simulator's values (repeatable), e.g. --param leso.wo=8 "
                              "--param controller.v_pn_ref=15; an array is written [a, b, c]. "
-                             "Everything else comes from config/relative_imm_ukf_params.yaml "
+                             "Everything else comes from config/interceptor_params.yaml "
                              "(interceptor) and parameters/sitl_parameters.yaml (bridge)")
     parser.add_argument("--pitch-aim", type=float, default=None,
                         help="airborne handover only: bridge gimbal.pitch_aim (deg) to hold "

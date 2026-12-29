@@ -926,10 +926,14 @@ class ScenarioBatchTest(unittest.TestCase):
         self.assertEqual(child(["/x/obj/main/betaflight_SITL.elf"]), "betaflight_SITL.elf")
         self.assertEqual(child(["/opt/ros/jazzy/bin/ros2", "launch", "apm_bridge", "sitl.launch.py"]), "ros2 launch apm_bridge")
         self.assertEqual(child(["/usr/bin/python3", "/opt/ros/jazzy/bin/ros2", "launch", "drone_interceptor",
-                                "launch_relative_imm_ukf.py"]), "ros2 launch drone_interceptor")
+                                "launch_interceptor.py"]), "ros2 launch drone_interceptor")
         self.assertEqual(child(["/ws/install/apm_bridge/lib/apm_bridge/custom_link_bridge_node", "--ros-args", "-r",
                                 "__node:=custom_link_bridge"]), "custom_link_bridge_node")
         self.assertEqual(child(["/ws/install/airsim_tracker/lib/airsim_tracker/airsim_tracker_node"]), "airsim_tracker_node")
+        self.assertEqual(child(["/ws/install/drone_interceptor/lib/drone_interceptor/interceptor_node"]),
+                         "interceptor_node")
+        # the interceptor's binary name until 2026-12-28: a stale one of an earlier batch, or of a
+        # workspace not yet renamed, is still recognised
         self.assertEqual(child(["/ws/install/drone_interceptor/lib/drone_interceptor/interceptor_node_relative_imm_ukf"]),
                          "interceptor_node_relative_imm_ukf")
         # anything that merely mentions these names is not a mission process
@@ -942,6 +946,7 @@ class ScenarioBatchTest(unittest.TestCase):
                      ["/opt/ros/jazzy/bin/ros2", "launch", "apm_bridge_extra", "x.launch.py"],
                      ["/usr/bin/python3", "/x/airsim_intercept_mission_unittest.py"],
                      ["/x/betaflight_SITL.elf.bak"], [], ["ros2"], ["/ws/custom_link_bridge_node_helper"],
+                     ["/ws/interceptor_node_helper"],                       # the binary name is matched exactly
                      ["/usr/bin/python3", "/x/tools/airsim_balloon_target.py.bak"],
                      ["python3", "/tmp/airsim_intercept_mission.py_backup"]):
             self.assertIsNone(child(argv), argv)

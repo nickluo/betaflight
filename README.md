@@ -230,7 +230,7 @@ from steady hover by separate CSV stages.
 
 [airsim_intercept_mission.py](src/test/sitl/airsim_intercept_mission.py) runs
 SITL, `apm_bridge/sitl.launch.py`, the real YOLO/NanoTrack `airsim_tracker`,
-and `drone_interceptor/launch_relative_imm_ukf.py` on ROS domain 77.
+and `drone_interceptor/launch_interceptor.py` on ROS domain 77.
 Use the calibrated simulation EEPROM, a rebuilt ROS workspace, and a running
 Cosys-AirSim environment with `Copter` and `TargetDrone`. AirSim connects to the
 bridge on TCP 5764; the bridge alone connects to SITL on 5763.
@@ -320,7 +320,7 @@ delivered up to the plant's full thrust; the profile's own value is the real
 machine's), the diagnostics topic, and - for a scripted airborne handover -
 `controller.standing_start`. Everything else - climb/descent ceilings, tilt limits,
 the body-rate and turn-radius governors, the gimbal window, the guidance
-tuning - is `drone_interceptor/config/relative_imm_ukf_params.yaml`'s (the
+tuning - is `drone_interceptor/config/interceptor_params.yaml`'s (the
 real machine's profile), and the bridge's, including the camera mount and the
 gimbal tracking loop, is `apm_bridge/parameters/sitl_parameters.yaml`'s. Change
 a value there, or for one run pass `--param section.key=value` (repeatable; it
@@ -575,7 +575,7 @@ the sway's rms, and how the pilot's wait went - `hand_trigger`: seconds waited,
 tolerance, whether the balloon settled) and the launcher's hand in
 `phases.launcher.handheld`, its sway bands included.
 
-Hover and orbit use the same packaged `relative_imm_ukf_params.yaml` controller
+Hover and orbit use the same packaged `interceptor_params.yaml` controller
 profile, and its bridge parameters are `apm_bridge/parameters/sitl_parameters.yaml`'s.
 The runner does not tune the nodes (since 2026-12-14; see "The per-run parameter
 file" earlier in this document) and does not select controller tuning from
@@ -583,6 +583,16 @@ file" earlier in this document) and does not select controller tuning from
 Target position/velocity ground truth remains confined to launcher setup and
 independent experiment scoring. Online adaptation uses measured LOS and IMU/UKF
 estimates, not the scenario's motion label.
+
+> **Status note (2026-12-28).** The paragraph above, the two paragraphs that follow, and the
+> "high-speed profile" list further down, describe the node's former `imm_ukf`
+> backend (its relative IMM-UKF estimator). The node now carries the `leso`
+> line-of-sight guidance alone: the target axial feed-forward, the per-pixel
+> speed gain, the pixel-gated terminal speed floor, the observability dither and
+> the terminal lateral decay were deleted with that backend, and no profile
+> carries a `perception` key any more. The current laws and their parameters are
+> documented in `drone_interceptor/doc/leso.md`; the packaged yaml's comments
+> are current.
 
 Both modes use `target_axial_feedforward_limit=3` m/s. The algorithm estimates
 target axial speed from IMU own velocity plus UKF relative velocity, rejects
@@ -800,7 +810,7 @@ hashes. This is **SITL-only tuning**, never a hardware recommendation, and the
 source EEPROM is not overwritten.
 
 The rendered-camera overlay uses capture-time bbox/LOS
-(`publish_prediction:=False`), timestamp-matched camera orientation in IMM-UKF,
+(`publish_prediction:=False`), timestamp-matched camera orientation in the interceptor node,
 and a bounded 0.25 s relative-state prediction to the control epoch. The general
 tracker still defaults to prediction mode. The simulation gimbal flies the
 tracking loop of `apm_bridge/parameters/sitl_parameters.yaml` - the vehicle's
@@ -819,7 +829,7 @@ workspace; no UE restart is needed:
 ```bash
 cd ~/workspace/fpv_ws
 colcon build --packages-select apm_bridge --cmake-target custom_link_bridge_node
-colcon build --packages-select drone_interceptor --cmake-target interceptor_node_relative_imm_ukf
+colcon build --packages-select drone_interceptor --cmake-target interceptor_node
 colcon build --packages-select airsim_tracker --symlink-install
 ```
 
@@ -1102,15 +1112,16 @@ has moved on since, its own comments are current):
 - Axial/vertical velocity gains are 1.5/4, lateral PN gain is 2.5, terminal
   lateral decay is 0.1, and observability dither is reduced to 0.1 m/s^2.
   Axial deadband is 0.05 m/s so low-speed terminal closure does not stall.
-  The profile retains perception position/size standard-deviation entries of
-  12/3 pixels. The current node does not consume these two YAML fields; its
-  internal measurement-noise model remains unchanged.
+  (That profile carried perception position/size standard-deviation entries
+  of 12/3 pixels; no profile does since 2026-12-28.)
 - Estimated capture range is 0.5 m, not the old 2 m early-hold trigger.
   This does **not** change the independent common-world 1 m hit criterion.
 
-The packaged `relative_imm_ukf_params.yaml` now includes these validated 20/20
-Camera8 controller settings, IMU aiding and vision-only mode, plus the retained
-perception entries. The `topics` block controls all five input subscriptions and
+The packaged `interceptor_params.yaml` descends from these validated 20/20
+Camera8 controller settings; of the entries above, the capture range, the
+deadband, `K_az` (4.0) and `vertical_brake_delay` (the brake itself is off)
+are the ones it still carries (see the status note of 2026-12-28).
+The `topics` block controls all five input subscriptions and
 both output publishers, including the camera-orientation input `topics.gimbal`.
 Names are applied at startup and follow normal ROS namespace/remapping rules.
 The packaged Bool mission input is `/fpv/mission_start`; without a parameter
@@ -1121,7 +1132,7 @@ or a mission trigger:
 
 ```bash
 ROS_DOMAIN_ID=178 /usr/bin/python3 \
-    ~/workspace/fpv_ws/src/drone_interceptor/test/relative_imm_ukf_topics_test.py -v
+    ~/workspace/fpv_ws/src/drone_interceptor/test/interceptor_topics_test.py -v
 ```
 
 The node's code-level defaults for optional limits remain disabled when no

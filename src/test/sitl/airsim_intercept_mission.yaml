@@ -37,7 +37,7 @@ img_h: 960
 
 guidance_speed: 40.0
 # The nodes' parameters are not set here: drone_interceptor's come from its
-# config/relative_imm_ukf_params.yaml and apm_bridge's from parameters/sitl_parameters.yaml.
+# config/interceptor_params.yaml and apm_bridge's from parameters/sitl_parameters.yaml.
 
 aim_only: false
 interactive: true

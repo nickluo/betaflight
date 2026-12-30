@@ -676,6 +676,33 @@ class InterceptMissionTest(unittest.TestCase):
         self.assertEqual(test.trajectory.writerow.call_args.args[0][29:33],
                          test.ros_iface.imu_quat)
 
+    def test_trajectory_appends_the_camera_orientation_after_the_link_columns(self):
+        # cam_qx..cam_qw 是最后四列: cl_abort 之后 (行 [43:47]), 表头与行同长; 没有相机位姿时为四个空值
+        test = self.make_mission()
+        test.stage = "mission"
+        test.t0 = 0
+        camera = (0.1, 0.2, 0.3, 0.9)
+        test.ros_iface = SimpleNamespace(
+            target_los=None, target_bbox=None, tracker_state=2, mission_state=True,
+            imu_quat=(0, 0, math.sqrt(.5), math.sqrt(.5)), gimbal_quat=camera)
+        test.gt = Mock(side_effect=[
+            {"pos": (0, 0, 0), "vel": (0, 0, 0), "rpy": (0, 0, 0)},
+            {"pos": (.5, 0, 0), "vel": (0, 0, 0), "rpy": (0, 0, 0)}])
+        test.modes = Mock(return_value=([0], 0))
+        test.trajectory = Mock()
+        test.sample()
+        row = test.trajectory.writerow.call_args.args[0]
+        self.assertEqual(mission.TRAJECTORY_COLUMNS[43:], ("cam_qx", "cam_qy", "cam_qz", "cam_qw"))
+        self.assertEqual(len(mission.TRAJECTORY_COLUMNS), 47)
+        self.assertEqual(row[43:47], camera)
+        self.assertEqual(len(row), len(mission.TRAJECTORY_COLUMNS))
+        test.ros_iface.gimbal_quat = None
+        test.gt = Mock(side_effect=[
+            {"pos": (0, 0, 0), "vel": (0, 0, 0), "rpy": (0, 0, 0)},
+            {"pos": (.5, 0, 0), "vel": (0, 0, 0), "rpy": (0, 0, 0)}])
+        test.sample()
+        self.assertEqual(test.trajectory.writerow.call_args.args[0][43:47], (None,) * 4)
+
     def test_hover_handover_uses_rc_takeoff_and_fc_hold(self):
         test = self.make_mission()
         test.origin = (0, 0, 0)

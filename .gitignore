@@ -66,3 +66,4 @@ eeprom.bin
 /tasks
 
 __pycache__/
+log/

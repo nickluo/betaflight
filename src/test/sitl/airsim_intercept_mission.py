@@ -306,6 +306,26 @@ def apply_param_overrides(params, items):
 
 BRIDGE_PARAMETERS = "install/apm_bridge/share/apm_bridge/parameters/sitl_parameters.yaml"
 
+# trajectory.csv, column by column. The first 43 are the flight record the batch script and the
+# analyses read (world scoring does not depend on the order); the last four carry the camera's
+# orientation (camera -> world, x y z w) so that camera_error_deg can be split into elevation,
+# azimuth and joint-angle parts offline.
+TRAJECTORY_COLUMNS = (
+    "stage", "t", "px", "py", "pz", "vx", "vy", "vz",
+    "roll", "pitch", "yaw", "modes", "flags",
+    "dist_target", "min_dist", "tracker_state", "mission_state",
+    "target_px", "target_py", "target_pz", "bbox_width",
+    "los_frame", "los_age", "camera_error_deg",
+    "target_vx", "target_vy", "target_vz",
+    "launcher_yaw_deg", "launcher_pitch_deg",
+    "fc_qx", "fc_qy", "fc_qz", "fc_qw",
+    "gps_fix", "gps_sats",
+    "cl_frames", "cl_env", "cl_imu", "cl_rc",
+    "cl_ringdrop", "cl_bytes",
+    "cl_navstate", "cl_abort",
+    "cam_qx", "cam_qy", "cam_qz", "cam_qw",
+)
+
 
 def bridge_parameters_path(ros_ws):
     return ros_ws / BRIDGE_PARAMETERS
@@ -927,7 +947,10 @@ class InterceptMission:
                diag.get("gps_fix"), diag.get("gps_sats"),
                diag.get("frames"), diag.get("env"), diag.get("imu"), diag.get("rc"),
                diag.get("ringdrop"), diag.get("bytes"),
-               diag.get("navstate"), diag.get("abort"))
+               diag.get("navstate"), diag.get("abort"),
+               # the camera's orientation (camera -> world, x y z w): camera_error_deg is the
+               # total angle only; with the orientation the error splits into its parts
+               *(camera if camera is not None else (None,) * 4))
         if self.trajectory:
             self.trajectory.writerow(row)
         state["modes"] = modes
@@ -1125,18 +1148,7 @@ class InterceptMission:
         self.trajectory_file = open(self.workdir / "trajectory.csv", "w", newline="")
         import csv
         self.trajectory = csv.writer(self.trajectory_file)
-        self.trajectory.writerow(("stage", "t", "px", "py", "pz", "vx", "vy", "vz",
-                                  "roll", "pitch", "yaw", "modes", "flags",
-                                  "dist_target", "min_dist", "tracker_state", "mission_state",
-                                  "target_px", "target_py", "target_pz", "bbox_width",
-                                  "los_frame", "los_age", "camera_error_deg",
-                                  "target_vx", "target_vy", "target_vz",
-                                  "launcher_yaw_deg", "launcher_pitch_deg",
-                                  "fc_qx", "fc_qy", "fc_qz", "fc_qw",
-                                  "gps_fix", "gps_sats",
-                                  "cl_frames", "cl_env", "cl_imu", "cl_rc",
-                                  "cl_ringdrop", "cl_bytes",
-                                  "cl_navstate", "cl_abort"))
+        self.trajectory.writerow(TRAJECTORY_COLUMNS)
 
     def fc_config_lines(self):
         """The Betaflight CLI lines the SITL is provisioned with, in order: the simulator's

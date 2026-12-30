@@ -1057,8 +1057,9 @@ class InterceptMissionTest(unittest.TestCase):
         its camera intrinsics must not reach the simulator, whose IMU is bias-free and whose
         camera is the one the mission sets up (--img-w/--img-h/--hfov)."""
         def parameters():
-            return {"camera": {"width_px": 1920, "height_px": 1200, "fov_deg": 71.51, "use_gimbal": True,
+            return {"camera": {"width_px": 1920, "height_px": 1200, "fov_deg": 71.51,
                                "intrinsics": [1333.0, 0.0, 960.0, 0.0, 1333.0, 600.0, 0.0, 0.0, 1.0]},
+                    "gimbal": {"use_gimbal": True},
                     "imu_bias": [0.0026, -0.0014, 0.0675],
                     "controller": {"v_pn_ref": 12.0}, "estimation": {}, "control": {}, "physics": {}}
         base = dict(guidance_speed=20.0)
@@ -1067,8 +1068,10 @@ class InterceptMissionTest(unittest.TestCase):
         params = parameters()
         mission.apply_interceptor_profile(params, SimpleNamespace(**base))
         self.assertEqual(params["imu_bias"], [0.0, 0.0, 0.0])
-        self.assertEqual(params["camera"], {"width_px": 1536, "height_px": 960, "fov_deg": 72.0,
-                                            "use_gimbal": True})
+        self.assertEqual(params["camera"], {"width_px": 1536, "height_px": 960, "fov_deg": 72.0})
+        # ...the camera's being on the gimbal is not the simulator's to change: that key lives in
+        # the gimbal group (drone_interceptor, 2026-12-30) and comes out as it went in
+        self.assertIs(params["gimbal"]["use_gimbal"], True)
         # ...the same arguments that set the simulator's camera set the node's
         params = parameters()
         mission.apply_interceptor_profile(
@@ -1087,14 +1090,15 @@ class InterceptMissionTest(unittest.TestCase):
         """User decision 2026-12-14: the mission script does not tune apm_bridge or
         drone_interceptor. Besides the simulator's camera, IMU bias, v_des, thrust-axis drag, aim
         offset and diagnostics topic (and the handover's standing start) it writes nothing: the
-        yaml's controller, estimation, control, physics and leso values come out as they went in,
-        launcher flight or handover, however low --guidance-speed is. (Until that day the script
-        wrote the leso.* block, the gimbal window, the heading-rate limit, the speed caps and a
-        v_pn_ref clamp from its own code.)"""
+        yaml's controller, gimbal, estimation, control, physics and leso values come out as they
+        went in, launcher flight or handover, however low --guidance-speed is. (Until that day the
+        script wrote the leso.* block, the gimbal window, the heading-rate limit, the speed caps and
+        a v_pn_ref clamp from its own code.)"""
         def parameters():
             return {"leso": {"wo": 9.0, "aim_drop_m": 0.1, "N": 6.0},
-                    "controller": {"v_des": 40.0, "v_pn_ref": 12.0, "gimbal_window_min_deg": 15.0,
-                                   "gimbal_window_keep_frac": 0.3, "max_yaw_rate": 0.1,
+                    "gimbal": {"use_gimbal": True, "gimbal_window_min_deg": 15.0,
+                               "gimbal_window_keep_frac": 0.3},
+                    "controller": {"v_des": 40.0, "v_pn_ref": 12.0, "max_yaw_rate": 0.1,
                                    "turn_radius_cap_factor": 0.9, "terminal_speed_floor": 9.0,
                                    "terminal_speed_los_rate_threshold": 0.4, "visual_speed_floor": 3.0,
                                    "standing_start": False, "visual_speed_slope": 1.2},
